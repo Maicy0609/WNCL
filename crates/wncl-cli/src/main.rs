@@ -240,6 +240,15 @@ fn show_config(client: &WnclClient) {
         "max_reconnect_attempts = {}",
         cfg.websocket.max_reconnect_attempts
     );
+    println!(
+        "reconnect_initial_backoff_ms = {}",
+        cfg.websocket.reconnect_initial_backoff_ms
+    );
+    println!(
+        "reconnect_max_backoff_ms = {}",
+        cfg.websocket.reconnect_max_backoff_ms
+    );
+    println!("max_message_bytes = {}", cfg.websocket.max_message_bytes);
     println!();
     println!("[doh]");
     println!("enabled = {}", cfg.doh.enabled);

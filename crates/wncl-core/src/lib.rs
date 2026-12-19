@@ -11,8 +11,9 @@ pub mod diagnostics;
 pub mod error;
 pub mod proxy;
 pub mod retry;
-pub(crate) mod websocket;
+pub mod websocket;
 
 pub use client::{CancelToken, Method, WnclClient, WnclRequest, WnclResponse, WnclStreamResponse};
 pub use config::WnclConfig;
 pub use error::WnclError;
+pub use websocket::{ReconnectPolicy, WnclWebSocket, WsClose, WsMessage, WsOptions};

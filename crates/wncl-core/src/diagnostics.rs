@@ -212,11 +212,9 @@ async fn check_connect_and_tls(
     }
 }
 
-async fn tls_handshake(
-    stream: tokio::net::TcpStream,
-    server_name: &str,
-    timeout: Duration,
-) -> CheckResult {
+/// TLS client connector shared by diagnostics and the WSS
+/// transport, so both verify certificates exactly the same way.
+pub(crate) fn tls_connector() -> tokio_rustls::TlsConnector {
     // System roots first: a Web-only egress proxy may present its
     // own CA installed in the OS store (reqwest verifies the same
     // way via the platform verifier). WebPKI roots are the fallback.
@@ -235,7 +233,15 @@ async fn tls_handshake(
     .unwrap_or_else(|_| panic!("aws-lc-rs provider supports default protocol versions"))
     .with_root_certificates(roots)
     .with_no_client_auth();
-    let connector = tokio_rustls::TlsConnector::from(Arc::new(config));
+    tokio_rustls::TlsConnector::from(Arc::new(config))
+}
+
+async fn tls_handshake(
+    stream: tokio::net::TcpStream,
+    server_name: &str,
+    timeout: Duration,
+) -> CheckResult {
+    let connector = tls_connector();
     let name = match rustls::pki_types::ServerName::try_from(server_name.to_string()) {
         Ok(n) => n,
         Err(e) => return CheckResult::new("TLS", CheckStatus::Fail, e.to_string()),

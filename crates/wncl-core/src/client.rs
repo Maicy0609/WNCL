@@ -506,6 +506,24 @@ impl WnclClient {
         })
     }
 
+    /// Open a WebSocket to an approved application message
+    /// service, sharing this client's proxy and config. Options
+    /// come from the `[websocket]` config section.
+    pub async fn connect_websocket(
+        &self,
+        url: &str,
+    ) -> Result<crate::websocket::WnclWebSocket, WnclError> {
+        crate::websocket::WnclWebSocket::connect(self, url).await
+    }
+
+    pub async fn connect_websocket_with_options(
+        &self,
+        url: &str,
+        options: crate::websocket::WsOptions,
+    ) -> Result<crate::websocket::WnclWebSocket, WnclError> {
+        crate::websocket::WnclWebSocket::connect_with_options(self, url, options).await
+    }
+
     async fn send_request_once(&self, req: &WnclRequest) -> Result<WnclResponse, WnclError> {
         let headers: Vec<(&str, &str)> = req
             .headers

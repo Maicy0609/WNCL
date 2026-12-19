@@ -7,6 +7,15 @@ Added / Changed / Fixed / Security 分节（无内容的小节省略）。
 
 ### Added
 
+- M6 WSS 传输：`WnclWebSocket` 客户端（自有 `WsMessage`/`WsOptions`，
+  不泄漏 tokio-tungstenite 类型），经 CONNECT 隧道（无代理/no_proxy
+  时直连）+ rustls 系统根 TLS + WebSocket 升级；心跳 ping/pong 与
+  pong 超时、断线重连（默认关、显式启用、次数/指数退避有界）、
+  消息 ID 请求-响应信封辅助、消息大小限制、关闭握手；
+  `wncl check websocket` 改真测（已批准 echo 服务单次往返）。
+  配置新增 `websocket.reconnect_initial_backoff_ms` /
+  `reconnect_max_backoff_ms` / `max_message_bytes`，
+  `websocket.reconnect` 默认改为 `false`（显式开启）
 - 项目章程 README（定位、架构、能力边界表、路线、安全要求）
 - docs/DEVELOPMENT.md 开发流程与提交规范（继承 fanqie 项目规范）
 - docs/ARCHITECTURE.md 架构设计（模块、统一 API、错误分类、CLI、配置）
