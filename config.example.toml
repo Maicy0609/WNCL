@@ -10,7 +10,8 @@ max_retries = 3
 
 [http]
 prefer_http2 = true
-user_agent = "WNCL/0.1"
+user_agent = "WNCL/0.1.0"
+max_body_bytes = 16777216
 
 [websocket]
 enabled = true

@@ -1,0 +1,19 @@
+[package]
+name = "wncl-cli"
+description = "WNCL command line interface"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "wncl"
+path = "src/main.rs"
+
+[lints]
+workspace = true
+
+[dependencies]
+clap = { version = "4.6.10", features = ["derive"] }
+tokio = { version = "1.54.2", features = ["macros", "rt-multi-thread"] }
+wncl-core = { path = "../wncl-core" }
