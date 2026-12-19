@@ -76,6 +76,11 @@ transport 与 adapters 先做 core 内的模块，API 稳定后再拆 crate）�
 
 - 代理密码、API Token 不写入示例配置、日志或诊断报告；
   优先从环境变量读取，必要时使用系统凭据存储。
+- 适配器凭据环境变量：邮件 `WNCL_MAIL_TOKEN`，数据库
+  `WNCL_DB_API_KEY`（可选 `WNCL_DB_BEARER_TOKEN`）；endpoint
+  由调用方传入代码，不写进配置文件。邮件/数据库适配器
+  必须有对应服务商的 HTTPS API，无凭据时只有本地 mock
+  验证，不声称真实服务已通。
 - 诊断报告必须对 URL 中的凭据、Authorization 请求头和
   敏感查询参数脱敏。
 - 重试只针对幂等或可重放的请求；POST 可能已在服务端执行成功，
