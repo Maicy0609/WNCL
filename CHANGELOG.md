@@ -7,6 +7,14 @@ Added / Changed / Fixed / Security 分节（无内容的小节省略）。
 
 ### Added
 
+- M8 CLI 补全：配置文件自动发现（`--config` → `WNCL_CONFIG` →
+  `./wncl.toml` → `$XDG_CONFIG_HOME/wncl/config.toml` →
+  `~/.config/wncl/config.toml` → 默认值，`config show` 显示
+  来源）、`diagnose --format md|json`、退出码规范
+  （0 成功 / 1 检查失败或 HTTP ≥400 / 2 用法或配置错误）、
+  `wncl completions <bash|zsh|fish|powershell|elvish>`
+  （clap_complete）、`--help` 环境变量清单补全
+
 - 项目章程 README（定位、架构、能力边界表、路线、安全要求）
 - docs/DEVELOPMENT.md 开发流程与提交规范（继承 fanqie 项目规范）
 - docs/ARCHITECTURE.md 架构设计（模块、统一 API、错误分类、CLI、配置）

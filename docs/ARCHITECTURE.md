@@ -98,8 +98,23 @@ impl WnclClient {
 | `wncl check websocket` | WebSocket 连通性测试 |
 | `wncl check doh` | DoH 查询测试 |
 | `wncl request URL` | 通过 WNCL 发送 HTTP 请求 |
-| `wncl config show` | 查看脱敏后的配置 |
-| `wncl diagnose` | 生成完整诊断报告 |
+| `wncl config show` | 查看脱敏后的配置（含来源路径） |
+| `wncl diagnose` | 生成完整诊断报告（`--format md\|json`，`--output PATH` 落盘、拒绝覆盖） |
+| `wncl completions <shell>` | 输出 shell 补全脚本（bash/zsh/fish/powershell/elvish） |
+
+退出码规范（脚本可依赖，`--help` 同步登记）：
+
+| 退出码 | 含义 |
+| --- | --- |
+| 0 | 成功（`BLOCKED`/`UNAVAILABLE` 是环境判定，不单独导致非零） |
+| 1 | 检查失败、`request` 收到 HTTP 状态 ≥400、或传输失败 |
+| 2 | 用法错误（clap 参数错误）或配置错误（文件缺失/非法） |
+
+环境变量清单：`HTTPS_PROXY`/`https_proxy`、`HTTP_PROXY`/
+`http_proxy`、`ALL_PROXY`/`all_proxy`、`NO_PROXY`/`no_proxy`
+（代理，`network.proxy_from_env = false` 时忽略）、
+`WNCL_CONFIG`（配置文件路径，被 `--config` 覆盖）、
+`WNCL_LOG`（日志 filter，覆盖 `logging.level`）。
 
 `wncl check` 预期输出形态（`BLOCKED` 是环境策略结果，
 不误报成软件故障）：
@@ -135,6 +150,13 @@ connect 结果。
 
 支持环境变量自动发现，同时允许 TOML 显式配置，
 示例见仓库根目录 `config.example.toml`。
+
+配置文件发现顺序（先命中者生效，`config show` 显示来源）：
+`--config PATH` → `WNCL_CONFIG` → `./wncl.toml` →
+`$XDG_CONFIG_HOME/wncl/config.toml` →
+`~/.config/wncl/config.toml` → 内置默认值。
+`--config` / `WNCL_CONFIG` 指向不存在的文件是配置错误
+（退出码 2），不静默回退默认值。
 
 安全要求：代理密码、API Token 不写入示例配置、日志或
 诊断报告；优先从环境变量读取，必要时使用系统凭据存储。

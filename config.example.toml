@@ -1,5 +1,7 @@
 # WNCL 配置示例。代理密码与 API Token 不要写进配置文件，
 # 优先从环境变量读取（HTTPS_PROXY / HTTP_PROXY / NO_PROXY）。
+# 发现顺序：--config > WNCL_CONFIG > ./wncl.toml >
+# $XDG_CONFIG_HOME/wncl/config.toml > ~/.config/wncl/config.toml。
 
 [network]
 proxy_from_env = true
