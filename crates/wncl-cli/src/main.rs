@@ -154,6 +154,13 @@ enum ReportFormat {
 
 #[tokio::main]
 async fn main() -> ExitCode {
+    // Rust ignores SIGPIPE, turning `wncl config show | head`
+    // into a broken-pipe panic. Restore the default Unix
+    // behaviour so piping into head/less exits quietly.
+    #[cfg(unix)]
+    unsafe {
+        libc::signal(libc::SIGPIPE, libc::SIG_DFL);
+    }
     // Clap exits 2 on usage errors and 0 on --help/--version,
     // which already matches the exit code contract.
     let cli = Cli::parse();
