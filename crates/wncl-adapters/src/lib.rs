@@ -16,7 +16,7 @@ pub mod time;
 // Re-exported so adapter modules keep addressing transport types
 // through `crate::` exactly as they did inside wncl-core.
 pub use wncl_transport::{WnclClient, WnclConfig, WnclError};
-pub use wncl_transport::{client, config, error, proxy, retry};
+pub(crate) use wncl_transport::{client, error, proxy, retry};
 
 pub use database::{DatabaseAdapter, QueryResult, TableQuery};
 pub use doh::{

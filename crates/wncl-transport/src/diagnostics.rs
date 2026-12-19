@@ -442,7 +442,10 @@ async fn check_doh(client: &WnclClient) -> CheckResult {
                 .and_then(|v| v.get("Answer").and_then(|a| a.as_array()).cloned())
                 .unwrap_or_default()
                 .iter()
-                .filter_map(|a| a.get("data").and_then(|d| d.as_str()).map(str::to_string))
+                .filter(|a| a.get("type").and_then(|t| t.as_u64()) == Some(1))
+                .filter_map(|a| a.get("data").and_then(|d| d.as_str()))
+                .filter(|d| d.parse::<std::net::Ipv4Addr>().is_ok())
+                .map(str::to_string)
                 .collect();
             let status_ok = resp
                 .json()
