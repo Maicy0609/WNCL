@@ -1,0 +1,26 @@
+# WNCL 配置示例。代理密码与 API Token 不要写进配置文件，
+# 优先从环境变量读取（HTTPS_PROXY / HTTP_PROXY / NO_PROXY）。
+
+[network]
+proxy_from_env = true
+connect_timeout_secs = 10
+request_timeout_secs = 30
+pool_idle_timeout_secs = 90
+max_retries = 3
+
+[http]
+prefer_http2 = true
+user_agent = "WNCL/0.1"
+
+[websocket]
+enabled = true
+heartbeat_interval_secs = 30
+reconnect = true
+max_reconnect_attempts = 5
+
+[doh]
+enabled = true
+endpoint = "https://cloudflare-dns.com/dns-query"
+
+[logging]
+level = "info"

@@ -1,0 +1,148 @@
+# WNCL 架构设计
+
+本文档登记 WNCL 的模块划分、统一 API、错误分类、CLI 与配置
+设计。能力边界以 README 的能力边界表为唯一权威；本文档与
+实现不一致时，先改实现或先改本文档，不留漂移。
+
+## 模块规划
+
+| 模块 | 职责 | 优先级 |
+| --- | --- | --- |
+| ProxyManager | 读取并管理 HTTP/HTTPS 代理配置、认证 | P0 |
+| HttpTransport | HTTP/1.1、HTTP/2 请求 | P0 |
+| Diagnostic | 代理、TLS、DNS、HTTP/2 连通性检测 | P0 |
+| RetryManager | 超时、退避重试、错误分类 | P0 |
+| DoH Adapter | 应用内部通过 HTTPS 查询 DNS | P1 |
+| Git Adapter | Git HTTPS 操作、仓库认证 | P1 |
+| File Adapter | HTTPS 文件上传、下载 | P1 |
+| WebSocket Transport | WSS 双向消息、心跳和重连 | P1 |
+| Time Adapter | HTTPS 时间 API | P2 |
+| Mail Adapter | 邮件服务商 HTTPS API | P2 |
+| Database Adapter | 支持托管数据库提供的 REST/Data API | P2 |
+
+v0.1 先两个 crate：`wncl-core`（含 transport 与 adapters
+模块）+ `wncl-cli`。API 稳定后再按
+`wncl-transport` / `wncl-adapters` 拆分；Workspace 只是代码
+组织方式，最终可编译成一个 CLI 二进制文件，不拆微服务。
+
+## 技术栈
+
+成熟库优先，不自己实现 HTTP、TLS 或 WebSocket 协议。
+
+| 依赖 | 用途 |
+| --- | --- |
+| tokio | 异步运行时 |
+| reqwest | HTTP/1.1、HTTP/2、代理（rustls） |
+| tokio-tungstenite | WebSocket/WSS |
+| rustls | TLS 实现 |
+| serde + toml | 配置文件 |
+| tracing | 日志与诊断 |
+| thiserror | 错误类型 |
+| clap | CLI 参数解析 |
+
+Rust 2024 Edition；工具链钉版见 docs/DEVELOPMENT.md，
+MSRV 按最终依赖版本锁定，不一开始追求复杂异步抽象。
+
+已知隐藏工作量：`tokio-tungstenite` 不支持 HTTP 代理，
+WSS 过代理需在连接层自写 CONNECT 隧道
+（连代理 → CONNECT + Proxy-Authorization → TLS → WS 升级），
+归 `wncl-core` 连接层，不等阶段 3 才发现。
+
+## 统一 API
+
+核心提供统一客户端，Adapter 只调用它，不各自建 Client、
+不各自读代理配置：
+
+```rust
+pub struct WnclClient { /* 内部持有传输实现，不泄漏其类型 */ }
+
+impl WnclClient {
+    pub async fn get(&self, url: &str) -> Result<WnclResponse, WnclError>;
+    pub async fn post(&self, url: &str, body: Vec<u8>)
+        -> Result<WnclResponse, WnclError>;
+}
+```
+
+- 公开 API 不返回 `reqwest::Response` 等底层类型；
+  `WnclResponse` 自带状态码、HTTP 版本、响应头与限长
+  流式 body。
+- 正式实现含请求超时、响应大小限制、错误分类、取消机制
+  与重试策略。
+- 重试只针对幂等或可重放的请求；POST 可能已在服务端
+  执行成功，不得无条件重试。
+
+## 错误分类
+
+| 错误类型 | 处理策略 |
+| --- | --- |
+| ProxyAuthentication | 检查代理认证信息，不自动反复重试 |
+| ProxyUnavailable | 指数退避重试 |
+| ConnectTimeout | 检查代理连接及目标服务 |
+| TlsError | 检查证书链、TLS 配置 |
+| HttpStatus | 根据状态码决定是否重试 |
+| RateLimited | 遵循 Retry-After |
+| DnsError | 检查 DoH 服务及响应 |
+| WebSocketClosed | 根据业务协议决定是否重连 |
+
+## CLI 设计
+
+第一版优先把诊断能力做完整：把已实测的网络特性固化为
+项目功能，而不是每次手动写脚本。
+
+| 命令 | 功能 |
+| --- | --- |
+| `wncl check` | 完整网络能力检测 |
+| `wncl check proxy` | 检测代理和认证 |
+| `wncl check tls` | TLS 握手测试 |
+| `wncl check http2` | HTTP/2 测试 |
+| `wncl check websocket` | WebSocket 连通性测试 |
+| `wncl check doh` | DoH 查询测试 |
+| `wncl request URL` | 通过 WNCL 发送 HTTP 请求 |
+| `wncl config show` | 查看脱敏后的配置 |
+| `wncl diagnose` | 生成完整诊断报告 |
+
+`wncl check` 预期输出形态（`BLOCKED` 是环境策略结果，
+不误报成软件故障）：
+
+```text
+WNCL Network Diagnostics
+
+[PASS] HTTP Proxy
+[PASS] Proxy Authentication
+[PASS] HTTPS Request
+[PASS] HTTP CONNECT :443
+[PASS] TLS 1.3
+[PASS] HTTP/2
+[PASS] WebSocket Upgrade
+[PASS] DoH Query
+
+[BLOCKED] Raw TCP
+[BLOCKED] Raw UDP
+[BLOCKED] ICMP
+[UNAVAILABLE] HTTP/3
+
+Summary: 8 passed, 3 blocked, 1 unavailable
+```
+
+注意 fake-IP 环境下直连 TCP 的 connect 可能假成功，
+`BLOCKED` 判定须靠读策略消息与超时分类，不能只看
+connect 结果。
+
+## 配置
+
+支持环境变量自动发现，同时允许 TOML 显式配置，
+示例见仓库根目录 `config.example.toml`。
+
+安全要求：代理密码、API Token 不写入示例配置、日志或
+诊断报告；优先从环境变量读取，必要时使用系统凭据存储。
+诊断报告对 URL 凭据、Authorization 头与敏感查询参数脱敏。
+
+## 环境基线（2026-12-19 沙箱实测）
+
+- 放行：经出口代理的 HTTP（仅 80）/ HTTPS CONNECT（仅 443）、
+  HTTP/2、DoH、WSS（CONNECT 443 内升级）、七个 HTTP 方法。
+- 不放行：直连原始 TCP（SSH/SMTP 等回策略消息）、UDP、
+  ICMP；HTTP/3 因 UDP 被禁不可用。
+- 系统 DNS 返回 fake-IP，不是真实地址。
+
+阶段 1 的验收就是在该环境中用 `wncl check` 复现以上结果。
