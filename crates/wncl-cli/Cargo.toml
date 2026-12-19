@@ -16,4 +16,5 @@ workspace = true
 [dependencies]
 clap = { version = "4.6.10", features = ["derive"] }
 tokio = { version = "1.54.2", features = ["macros", "rt-multi-thread"] }
+tracing-subscriber = { version = "0.3.23", features = ["env-filter", "fmt"] }
 wncl-core = { path = "../wncl-core" }

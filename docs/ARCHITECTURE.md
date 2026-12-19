@@ -124,6 +124,9 @@ WNCL Network Diagnostics
 Summary: 8 passed, 3 blocked, 1 unavailable
 ```
 
+实际输出随环境而变（例如 Raw UDP 可能被拦截器代答而报 PASS、
+ICMP 无权限报 UNAVAILABLE）；上例是形态示意，不是固定计数。
+
 注意 fake-IP 环境下直连 TCP 的 connect 可能假成功，
 `BLOCKED` 判定须靠读策略消息与超时分类，不能只看
 connect 结果。
@@ -141,8 +144,9 @@ connect 结果。
 
 - 放行：经出口代理的 HTTP（仅 80）/ HTTPS CONNECT（仅 443）、
   HTTP/2、DoH、WSS（CONNECT 443 内升级）、七个 HTTP 方法。
-- 不放行：直连原始 TCP（SSH/SMTP 等回策略消息）、UDP、
-  ICMP；HTTP/3 因 UDP 被禁不可用。
+- 不放行：直连原始 TCP（回策略消息，M2 真探测复现）、ICMP；
+  HTTP/3 不可用。直连 UDP DNS 查询到 1.1.1.1:53 有应答
+  （M2 实测，疑似拦截器代答），不证明通用 UDP 可用。
 - 系统 DNS 返回 fake-IP，不是真实地址。
 
 阶段 1 的验收就是在该环境中用 `wncl check` 复现以上结果。
