@@ -9,6 +9,7 @@ pub mod config;
 pub(crate) mod connect;
 pub mod diagnostics;
 pub mod error;
+pub mod files;
 pub mod proxy;
 pub mod retry;
 pub(crate) mod websocket;
@@ -16,3 +17,7 @@ pub(crate) mod websocket;
 pub use client::{CancelToken, Method, WnclClient, WnclRequest, WnclResponse, WnclStreamResponse};
 pub use config::WnclConfig;
 pub use error::WnclError;
+pub use files::{
+    DownloadOptions, DownloadReport, MultipartField, MultipartFile, UploadOptions,
+    build_multipart_body, download_file, sha256_hex, upload_file_multipart, upload_multipart,
+};
