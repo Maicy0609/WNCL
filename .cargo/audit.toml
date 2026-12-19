@@ -1,0 +1,9 @@
+[advisories]
+ignore = [
+    # ring is unmaintained (RUSTSEC-2025-0007). It is not in the
+    # built dependency graph for any target (cargo tree -i ring is
+    # empty); it only remains as an optional lockfile entry pulled
+    # by dev-dependency metadata. Revisit if it ever becomes a real
+    # dependency.
+    "RUSTSEC-2025-0007",
+]

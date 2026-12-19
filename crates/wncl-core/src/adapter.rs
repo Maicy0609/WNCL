@@ -121,17 +121,17 @@ fn extract_provider_message(body: &[u8]) -> Option<String> {
     // PostgREST shape: {code, message, details, hint}.
     if let Some(message) = obj.get("message").and_then(|v| v.as_str()) {
         let mut parts = Vec::new();
-        if let Some(code) = obj.get("code").and_then(|v| v.as_str()) {
-            if !code.is_empty() {
-                parts.push(code.to_string());
-            }
+        if let Some(code) = obj.get("code").and_then(|v| v.as_str())
+            && !code.is_empty()
+        {
+            parts.push(code.to_string());
         }
         parts.push(message.to_string());
         for key in ["details", "hint"] {
-            if let Some(extra) = obj.get(key).and_then(|v| v.as_str()) {
-                if !extra.is_empty() {
-                    parts.push(extra.to_string());
-                }
+            if let Some(extra) = obj.get(key).and_then(|v| v.as_str())
+                && !extra.is_empty()
+            {
+                parts.push(extra.to_string());
             }
         }
         return Some(parts.join(": "));

@@ -95,6 +95,20 @@ enum Command {
         #[arg(long, value_enum, default_value_t = ReportFormat::Md)]
         format: ReportFormat,
     },
+    /// Query DNS over HTTPS (WNCL-internal; does not change system DNS).
+    Doh {
+        /// Domain name to query.
+        name: String,
+        /// Record type: A, AAAA, CNAME, TXT, MX, NS, SOA, PTR, SRV, CAA.
+        #[arg(long = "type", default_value = "A")]
+        record_type: String,
+    },
+    /// Estimate server time from an HTTPS Date header.
+    Time {
+        /// https:// URL whose Date header is sampled.
+        #[arg(default_value = "https://example.com/")]
+        url: String,
+    },
     /// Print a shell completion script to stdout.
     Completions {
         /// Shell to generate completions for.
@@ -263,6 +277,48 @@ async fn run(cli: Cli) -> Result<u8, WnclError> {
             action: ConfigAction::Show,
         } => {
             show_config(&client, &loaded.source);
+            Ok(EXIT_OK)
+        }
+        Command::Doh { name, record_type } => {
+            let record_type = match record_type.to_ascii_uppercase().as_str() {
+                "A" => wncl_core::RecordType::A,
+                "AAAA" => wncl_core::RecordType::Aaaa,
+                "CNAME" => wncl_core::RecordType::Cname,
+                "TXT" => wncl_core::RecordType::Txt,
+                "MX" => wncl_core::RecordType::Mx,
+                "NS" => wncl_core::RecordType::Ns,
+                "SOA" => wncl_core::RecordType::Soa,
+                "PTR" => wncl_core::RecordType::Ptr,
+                "SRV" => wncl_core::RecordType::Srv,
+                "CAA" => wncl_core::RecordType::Caa,
+                other => {
+                    return Err(WnclError::InvalidConfig(format!(
+                        "unknown record type {other}"
+                    )));
+                }
+            };
+            let doh = wncl_core::DohClient::new(client.clone())?;
+            let resp = doh.query(&name, record_type).await?;
+            for record in &resp.answers {
+                println!(
+                    "{} {:?} ttl={} {:?}",
+                    record.name, record.record_type, record.ttl, record.data
+                );
+            }
+            if resp.answers.is_empty() {
+                println!("no answers (status {})", resp.status);
+            }
+            Ok(EXIT_OK)
+        }
+        Command::Time { url } => {
+            let time = wncl_core::TimeAdapter::new(client.clone());
+            let sample = time.sample_date_header(&url).await?;
+            println!(
+                "server_unix={:.3} offset_secs={:.3} rtt_ms={:.1}",
+                sample.server_unix_secs,
+                sample.offset_secs,
+                sample.rtt.as_secs_f64() * 1000.0
+            );
             Ok(EXIT_OK)
         }
         Command::Completions { .. } => unreachable!("handled before config load"),

@@ -106,10 +106,10 @@ fn userinfo(url: &str) -> Option<&str> {
 /// from a URL so it is safe for logs and diagnostic reports.
 pub fn redact_url(url: &str) -> String {
     let mut out = url.to_string();
-    if let Some(info) = userinfo(url) {
-        if !info.is_empty() {
-            out = out.replacen(&format!("{info}@"), "***@", 1);
-        }
+    if let Some(info) = userinfo(url)
+        && !info.is_empty()
+    {
+        out = out.replacen(&format!("{info}@"), "***@", 1);
     }
     for sep in ['?', '#'] {
         if let Some((base, params)) = out.split_once(sep) {
@@ -165,14 +165,19 @@ fn is_sensitive_key(key: &str) -> bool {
     .any(|s| decoded == *s || decoded.contains(s))
 }
 
-fn percent_decode(s: &str) -> String {
+pub(crate) fn percent_decode(s: &str) -> String {
     let bytes = s.as_bytes();
     let mut out = Vec::with_capacity(bytes.len());
     let mut i = 0;
     while i < bytes.len() {
+        // Byte-wise hex check: slicing &str here would panic on
+        // non-ASCII input after '%'.
         if bytes[i] == b'%'
             && i + 2 < bytes.len()
-            && let Ok(v) = u8::from_str_radix(&s[i + 1..i + 3], 16)
+            && bytes[i + 1].is_ascii_hexdigit()
+            && bytes[i + 2].is_ascii_hexdigit()
+            && let Ok(v) =
+                u8::from_str_radix(std::str::from_utf8(&bytes[i + 1..i + 3]).unwrap(), 16)
         {
             out.push(v);
             i += 3;

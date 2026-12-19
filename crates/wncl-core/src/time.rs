@@ -301,10 +301,10 @@ pub fn parse_json_time(value: &serde_json::Value) -> Option<f64> {
         "iso8601",
         "time",
     ] {
-        if let Some(text) = obj.get(key).and_then(|v| v.as_str()) {
-            if let Some(secs) = parse_iso8601(text) {
-                return Some(secs);
-            }
+        if let Some(text) = obj.get(key).and_then(|v| v.as_str())
+            && let Some(secs) = parse_iso8601(text)
+        {
+            return Some(secs);
         }
     }
     None
