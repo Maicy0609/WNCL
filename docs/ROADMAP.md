@@ -17,7 +17,7 @@
 | M4 | `feat/git-adapter` | Git HTTPS（调系统 git、凭据走环境/askpass 不嵌 URL）+ GitHub API 适配器（token 环境变量、限流处理） | 真仓库 clone/fetch/push 通 | ⏳ |
 | M5 | `feat/file-adapter` | 文件下载（Range 续传、校验和、进度）+ 上传（multipart） | 大文件断点续传实测 | ⏳ |
 | M6 | `feat/websocket-transport` | 自写 CONNECT 隧道层 + WSS 心跳/重连/消息 ID/大小限制，`check websocket` 真测 | 长连接稳定、断线自动恢复会话 | ⏳ |
-| M7 | `feat/time-mail-db-adapters` | 时间 API、邮件服务商 HTTPS API、托管数据库 REST/Data API 三个 P2 适配器 | 各自真实服务实测（邮件/数据库需维护者给服务商与凭据） | ⏳ |
+| M7 | `feat/time-mail-db-adapters` | 时间 API、邮件服务商 HTTPS API、托管数据库 REST/Data API 三个 P2 适配器 | 各自真实服务实测（邮件/数据库需维护者给服务商与凭据） | 🔄 时间已用 example.com `Date` 头真测；邮件/数据库本地 mock 实测，待维护者给服务商与凭据后真测 |
 | M8 | `feat/cli-complete` | 配置文件自动发现、diagnose 报告导出、退出码规范、shell 补全 | CLI 命令表全部落地 | ⏳ |
 | M9 | `chore/ci-quality` | GitHub CI（fmt/clippy/test/e2e/audit）、cargo audit、配置与脱敏 fuzz、MSRV 验证、API 文档与示例 | CI 全绿、audit 清零 | ⏳ |
 | M10 | `release/v0.1.0` | 建 GitHub 仓库并推送（需维护者批准）、版本 bump、CHANGELOG 归档、Release 分节正文、Linux/Windows 二进制 | v0.1.0 Release 发布 | ⏳ |

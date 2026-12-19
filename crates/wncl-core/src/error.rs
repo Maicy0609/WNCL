@@ -16,6 +16,12 @@ pub enum WnclError {
     TlsError(String),
     #[error("HTTP status {status}")]
     HttpStatus { status: u16 },
+    /// A provider API (mail / database / time service) rejected the
+    /// request. `message` is the provider's own explanation, already
+    /// redacted and truncated by the adapter; it never contains the
+    /// credential that was sent.
+    #[error("provider error (HTTP {status}): {message}")]
+    ProviderError { status: u16, message: String },
     #[error("rate limited")]
     RateLimited { retry_after_secs: Option<u64> },
     #[error("DNS error: {0}")]
@@ -44,6 +50,7 @@ impl WnclError {
             | WnclError::ConnectTimeout(_)
             | WnclError::RateLimited { .. } => true,
             WnclError::HttpStatus { status } => *status >= 500,
+            WnclError::ProviderError { status, .. } => *status >= 500,
             _ => false,
         }
     }

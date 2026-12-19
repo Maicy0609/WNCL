@@ -20,6 +20,27 @@
 | Mail Adapter | 邮件服务商 HTTPS API | P2 |
 | Database Adapter | 支持托管数据库提供的 REST/Data API | P2 |
 
+M7 三个 P2 适配器已落地为 `wncl-core` 的 `time` / `mail` /
+`database` 模块，共享 `adapter` 内部 helper（endpoint 校验：
+HTTPS 必需、明文 HTTP 仅 loopback mock/dev；凭据只读环境变量；
+服务商错误脱敏截断后映射为 `WnclError::ProviderError`）：
+
+- Time：`Date` 头（IMF-fixdate，兼收 RFC 850 / asctime）或
+  JSON 时间 API 采样，串行限速、多次取中位，报告偏差与
+  不确定度；不等价于 NTP，不改系统时钟。
+- Mail：Resend 风格 `POST {from,to,subject,text,html}` +
+  Bearer token（`WNCL_MAIL_TOKEN`），可选幂等键；POST 不自动
+  重试防重复投递；不等价于 SMTP。
+- Database：PostgREST 风格表端点（select/filter/order/limit、
+  insert/upsert/update/delete、`Prefer` 返回与计数），
+  `apikey` + Bearer 双头（`WNCL_DB_API_KEY` /
+  `WNCL_DB_BEARER_TOKEN`）；表/列名限普通标识符，无过滤的
+  update/delete 直接拒绝；不等价于数据库直连，无事务与
+  任意 SQL。
+
+时间适配器已真测（example.com `Date` 头）；邮件/数据库
+只有本地 mock 实测，真实服务验证待维护者给服务商与凭据。
+
 v0.1 先两个 crate：`wncl-core`（含 transport 与 adapters
 模块）+ `wncl-cli`。API 稳定后再按
 `wncl-transport` / `wncl-adapters` 拆分；Workspace 只是代码
@@ -80,6 +101,7 @@ impl WnclClient {
 | ConnectTimeout | 检查代理连接及目标服务 |
 | TlsError | 检查证书链、TLS 配置 |
 | HttpStatus | 根据状态码决定是否重试 |
+| ProviderError | 服务商 API 拒绝（邮件/数据库/时间），消息已脱敏截断；5xx 可重试（非幂等请求仍不自动重试） |
 | RateLimited | 遵循 Retry-After |
 | DnsError | 检查 DoH 服务及响应 |
 | WebSocketClosed | 根据业务协议决定是否重连 |
