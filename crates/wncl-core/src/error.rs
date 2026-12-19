@@ -28,6 +28,8 @@ pub enum WnclError {
     InvalidConfig(String),
     #[error("response body exceeds {limit} byte limit")]
     BodyTooLarge { limit: usize },
+    #[error("cancelled")]
+    Cancelled,
     #[error("transport error: {0}")]
     Transport(String),
 }

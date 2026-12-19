@@ -1,5 +1,7 @@
 use std::error::Error as _;
 use std::fmt;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use crate::config::WnclConfig;
@@ -32,6 +34,181 @@ impl WnclResponse {
 
     pub fn is_http2(&self) -> bool {
         self.version.starts_with("HTTP/2")
+    }
+}
+
+/// HTTP method. Idempotency follows RFC 9110 and drives retries.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Method {
+    Get,
+    Head,
+    Post,
+    Put,
+    Patch,
+    Delete,
+    Options,
+}
+
+impl Method {
+    pub fn is_idempotent(&self) -> bool {
+        matches!(
+            self,
+            Method::Get | Method::Head | Method::Put | Method::Delete | Method::Options
+        )
+    }
+
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Method::Get => "GET",
+            Method::Head => "HEAD",
+            Method::Post => "POST",
+            Method::Put => "PUT",
+            Method::Patch => "PATCH",
+            Method::Delete => "DELETE",
+            Method::Options => "OPTIONS",
+        }
+    }
+
+    pub fn parse(s: &str) -> Result<Self, WnclError> {
+        match s.to_ascii_uppercase().as_str() {
+            "GET" => Ok(Method::Get),
+            "HEAD" => Ok(Method::Head),
+            "POST" => Ok(Method::Post),
+            "PUT" => Ok(Method::Put),
+            "PATCH" => Ok(Method::Patch),
+            "DELETE" => Ok(Method::Delete),
+            "OPTIONS" => Ok(Method::Options),
+            other => Err(WnclError::InvalidConfig(format!("unknown method {other}"))),
+        }
+    }
+}
+
+/// One HTTP request through the unified client.
+#[derive(Clone)]
+pub struct WnclRequest {
+    pub method: Method,
+    pub url: String,
+    pub headers: Vec<(String, String)>,
+    pub body: Option<Vec<u8>>,
+}
+
+impl fmt::Debug for WnclRequest {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        // Headers may carry Authorization; body may carry secrets.
+        f.debug_struct("WnclRequest")
+            .field("method", &self.method)
+            .field("url", &redact_url(&self.url))
+            .field(
+                "headers",
+                &self
+                    .headers
+                    .iter()
+                    .map(|(k, _)| k.as_str())
+                    .collect::<Vec<_>>(),
+            )
+            .field("body_len", &self.body.as_ref().map(|b| b.len()))
+            .finish()
+    }
+}
+
+impl WnclRequest {
+    pub fn new(method: Method, url: impl Into<String>) -> Self {
+        Self {
+            method,
+            url: url.into(),
+            headers: Vec::new(),
+            body: None,
+        }
+    }
+
+    pub fn header(mut self, name: impl Into<String>, value: impl Into<String>) -> Self {
+        self.headers.push((name.into(), value.into()));
+        self
+    }
+
+    pub fn body(mut self, body: Vec<u8>) -> Self {
+        self.body = Some(body);
+        self
+    }
+
+    pub fn json(mut self, value: &serde_json::Value) -> Self {
+        self.headers
+            .retain(|(k, _)| !k.eq_ignore_ascii_case("content-type"));
+        self.headers
+            .push(("content-type".into(), "application/json".into()));
+        self.body = Some(value.to_string().into_bytes());
+        self
+    }
+}
+
+/// Cooperative cancellation for in-flight requests.
+#[derive(Debug, Clone, Default)]
+pub struct CancelToken {
+    cancelled: Arc<AtomicBool>,
+    notify: Arc<tokio::sync::Notify>,
+}
+
+impl CancelToken {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn cancel(&self) {
+        self.cancelled.store(true, Ordering::SeqCst);
+        self.notify.notify_waiters();
+    }
+
+    pub fn is_cancelled(&self) -> bool {
+        self.cancelled.load(Ordering::SeqCst)
+    }
+
+    pub async fn cancelled(&self) {
+        loop {
+            // Register the waiter before checking the flag, or a
+            // cancel landing between check and wait is lost.
+            let notified = self.notify.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            if self.is_cancelled() {
+                return;
+            }
+            notified.await;
+        }
+    }
+}
+
+/// Streaming response: headers up front, body chunks over a channel
+/// so large downloads never need full buffering. Note: no retries,
+/// no body-size cap, and 429 is returned as a response, unlike the
+/// buffered request path; the caller owns those policies here.
+pub struct WnclStreamResponse {
+    pub status: u16,
+    pub version: String,
+    pub headers: Vec<(String, String)>,
+    pub chunks: tokio::sync::mpsc::Receiver<Result<Vec<u8>, WnclError>>,
+}
+
+impl fmt::Debug for WnclStreamResponse {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("WnclStreamResponse")
+            .field("status", &self.status)
+            .field("version", &self.version)
+            .field(
+                "headers",
+                &self
+                    .headers
+                    .iter()
+                    .map(|(k, _)| k.as_str())
+                    .collect::<Vec<_>>(),
+            )
+            .finish_non_exhaustive()
+    }
+}
+
+impl WnclResponse {
+    pub fn json(&self) -> Result<serde_json::Value, WnclError> {
+        serde_json::from_slice(&self.body)
+            .map_err(|e| WnclError::Transport(format!("invalid JSON response: {e}")))
     }
 }
 
@@ -119,7 +296,7 @@ impl WnclClient {
         validate_url(url)?;
         let mut attempt = 0;
         loop {
-            match self.send_once(url, headers, None).await {
+            match self.send_once(Method::Get, url, headers, None).await {
                 Ok(resp) if resp.status >= 500 => {
                     // 5xx is retryable for idempotent GET, but the
                     // final response (with body) is still returned
@@ -160,23 +337,186 @@ impl WnclClient {
     /// the server before the failure was observed.
     pub async fn post(&self, url: &str, body: Vec<u8>) -> Result<WnclResponse, WnclError> {
         validate_url(url)?;
-        self.send_once(url, &[], Some(body)).await
+        self.send_once(Method::Post, url, &[], Some(body)).await
     }
 
-    async fn send_once(
+    pub async fn get_json(&self, url: &str) -> Result<serde_json::Value, WnclError> {
+        let resp = self
+            .get_with_headers(url, &[("accept", "application/json")])
+            .await?;
+        if resp.status >= 400 {
+            return Err(WnclError::HttpStatus {
+                status: resp.status,
+            });
+        }
+        resp.json()
+    }
+
+    pub async fn post_json(
         &self,
         url: &str,
-        headers: &[(&str, &str)],
-        body: Option<Vec<u8>>,
+        value: &serde_json::Value,
     ) -> Result<WnclResponse, WnclError> {
-        let mut req = match &body {
-            Some(bytes) => self.inner.post(url).body(bytes.clone()),
-            None => self.inner.get(url),
-        };
-        for (k, v) in headers {
-            req = req.header(*k, *v);
+        self.request(WnclRequest::new(Method::Post, url).json(value))
+            .await
+    }
+
+    /// Send an arbitrary request. Retries follow method idempotency:
+    /// GET/HEAD/PUT/DELETE/OPTIONS may retry, POST/PATCH never do.
+    pub async fn request(&self, req: WnclRequest) -> Result<WnclResponse, WnclError> {
+        self.request_cancellable(req, None).await
+    }
+
+    pub async fn request_cancellable(
+        &self,
+        req: WnclRequest,
+        cancel: Option<CancelToken>,
+    ) -> Result<WnclResponse, WnclError> {
+        validate_url(&req.url)?;
+        tracing::debug!(
+            method = req.method.as_str(),
+            url = %redact_url(&req.url),
+            "wncl request"
+        );
+        let idempotent = req.method.is_idempotent();
+        let mut attempt = 0;
+        loop {
+            if cancel.as_ref().is_some_and(|c| c.is_cancelled()) {
+                return Err(WnclError::Cancelled);
+            }
+            let send = self.send_request_once(&req);
+            let result = match &cancel {
+                Some(token) => {
+                    tokio::select! {
+                        r = send => r,
+                        _ = token.cancelled() => {
+                            return Err(WnclError::Cancelled);
+                        }
+                    }
+                }
+                None => send.await,
+            };
+            match result {
+                Ok(resp) if resp.status >= 500 && idempotent => {
+                    let err = WnclError::HttpStatus {
+                        status: resp.status,
+                    };
+                    if self.retry.should_retry(&err, attempt, true) {
+                        let delay = resp
+                            .header("retry-after")
+                            .and_then(|v| v.parse::<u64>().ok())
+                            .map(|secs| {
+                                self.retry.delay_for(
+                                    attempt,
+                                    &WnclError::RateLimited {
+                                        retry_after_secs: Some(secs),
+                                    },
+                                )
+                            })
+                            .unwrap_or_else(|| self.retry.delay_for(attempt, &err));
+                        self.sleep_cancellable(delay, &cancel).await?;
+                        attempt += 1;
+                    } else {
+                        return Ok(resp);
+                    }
+                }
+                Ok(resp) => return Ok(resp),
+                Err(err) if self.retry.should_retry(&err, attempt, idempotent) => {
+                    let delay = self.retry.delay_for(attempt, &err);
+                    self.sleep_cancellable(delay, &cancel).await?;
+                    attempt += 1;
+                }
+                Err(err) => return Err(err),
+            }
         }
-        let mut resp = req.send().await.map_err(map_reqwest_error)?;
+    }
+
+    async fn sleep_cancellable(
+        &self,
+        delay: Duration,
+        cancel: &Option<CancelToken>,
+    ) -> Result<(), WnclError> {
+        match cancel {
+            Some(token) => {
+                tokio::select! {
+                    _ = tokio::time::sleep(delay) => Ok(()),
+                    _ = token.cancelled() => Err(WnclError::Cancelled),
+                }
+            }
+            None => {
+                tokio::time::sleep(delay).await;
+                Ok(())
+            }
+        }
+    }
+
+    /// Streaming GET for large bodies. The caller owns chunk
+    /// consumption; dropping the receiver stops the transfer.
+    pub async fn get_stream(&self, url: &str) -> Result<WnclStreamResponse, WnclError> {
+        self.request_stream(WnclRequest::new(Method::Get, url))
+            .await
+    }
+
+    pub async fn request_stream(&self, req: WnclRequest) -> Result<WnclStreamResponse, WnclError> {
+        validate_url(&req.url)?;
+        let mut builder = self.inner.request(
+            reqwest::Method::from_bytes(req.method.as_str().as_bytes())
+                .map_err(|e| WnclError::InvalidConfig(e.to_string()))?,
+            &req.url,
+        );
+        for (k, v) in &req.headers {
+            builder = builder.header(k, v);
+        }
+        if let Some(body) = &req.body {
+            builder = builder.body(body.clone());
+        }
+        let mut resp = builder.send().await.map_err(map_reqwest_error)?;
+        let status = resp.status().as_u16();
+        if status == 407 {
+            return Err(WnclError::ProxyAuthentication);
+        }
+        let version = format!("{:?}", resp.version());
+        let headers: Vec<(String, String)> = resp
+            .headers()
+            .iter()
+            .map(|(k, v)| (k.to_string(), v.to_str().unwrap_or_default().to_string()))
+            .collect();
+        let (tx, rx) = tokio::sync::mpsc::channel::<Result<Vec<u8>, WnclError>>(16);
+        tokio::spawn(async move {
+            loop {
+                match resp.chunk().await {
+                    Ok(Some(chunk)) => {
+                        if tx.send(Ok(chunk.to_vec())).await.is_err() {
+                            break;
+                        }
+                    }
+                    Ok(None) => break,
+                    Err(e) => {
+                        let _ = tx.send(Err(map_reqwest_error(e))).await;
+                        break;
+                    }
+                }
+            }
+        });
+        Ok(WnclStreamResponse {
+            status,
+            version,
+            headers,
+            chunks: rx,
+        })
+    }
+
+    async fn send_request_once(&self, req: &WnclRequest) -> Result<WnclResponse, WnclError> {
+        let headers: Vec<(&str, &str)> = req
+            .headers
+            .iter()
+            .map(|(k, v)| (k.as_str(), v.as_str()))
+            .collect();
+        self.send_once(req.method, &req.url, &headers, req.body.clone())
+            .await
+    }
+
+    async fn read_response(&self, mut resp: reqwest::Response) -> Result<WnclResponse, WnclError> {
         let status = resp.status().as_u16();
         if status == 407 {
             return Err(WnclError::ProxyAuthentication);
@@ -209,6 +549,28 @@ impl WnclClient {
             headers,
             body: body_bytes,
         })
+    }
+
+    async fn send_once(
+        &self,
+        method: Method,
+        url: &str,
+        headers: &[(&str, &str)],
+        body: Option<Vec<u8>>,
+    ) -> Result<WnclResponse, WnclError> {
+        let mut req = self.inner.request(
+            reqwest::Method::from_bytes(method.as_str().as_bytes())
+                .map_err(|e| WnclError::InvalidConfig(e.to_string()))?,
+            url,
+        );
+        for (k, v) in headers {
+            req = req.header(*k, *v);
+        }
+        if let Some(bytes) = body {
+            req = req.body(bytes);
+        }
+        let resp = req.send().await.map_err(map_reqwest_error)?;
+        self.read_response(resp).await
     }
 }
 
