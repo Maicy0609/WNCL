@@ -15,6 +15,8 @@ pub mod time;
 
 // Re-exported so adapter modules keep addressing transport types
 // through `crate::` exactly as they did inside wncl-core.
+#[cfg(test)]
+pub(crate) use wncl_transport::config;
 pub use wncl_transport::{WnclClient, WnclConfig, WnclError};
 pub(crate) use wncl_transport::{client, error, proxy, retry};
 
