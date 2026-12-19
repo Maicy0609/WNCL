@@ -1,6 +1,6 @@
 # 迁移指南
 
-## 单 crate → 三 crate（M11，未发布版本）
+## core 拆为门面 + transport/adapters（M11，未发布版本）
 
 `wncl-core` 拆为门面 + 两个子 crate，下游有三种依赖方式：
 
