@@ -15,9 +15,15 @@ max_body_bytes = 16777216
 
 [websocket]
 enabled = true
+# 心跳 ping 间隔（秒），0 表示关闭心跳。
 heartbeat_interval_secs = 30
-reconnect = true
+# 断线重连默认关闭、必须显式开启：静默重连可能重复应用消息。
+reconnect = false
 max_reconnect_attempts = 5
+reconnect_initial_backoff_ms = 500
+reconnect_max_backoff_ms = 30000
+# 单条消息大小上限（字节，双向）。
+max_message_bytes = 1048576
 
 [doh]
 enabled = true

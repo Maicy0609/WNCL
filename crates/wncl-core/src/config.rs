@@ -94,9 +94,17 @@ impl Default for HttpConfig {
 #[serde(default, deny_unknown_fields)]
 pub struct WebSocketConfig {
     pub enabled: bool,
+    /// 0 disables the heartbeat ping.
     pub heartbeat_interval_secs: u64,
+    /// Reconnect is opt-in: silently re-establishing a session can
+    /// duplicate application messages, so it only happens when the
+    /// user (or caller, via `WsOptions`) explicitly enables it.
     pub reconnect: bool,
     pub max_reconnect_attempts: u32,
+    pub reconnect_initial_backoff_ms: u64,
+    pub reconnect_max_backoff_ms: u64,
+    /// Hard cap on one message, both directions.
+    pub max_message_bytes: usize,
 }
 
 impl Default for WebSocketConfig {
@@ -104,8 +112,11 @@ impl Default for WebSocketConfig {
         Self {
             enabled: true,
             heartbeat_interval_secs: 30,
-            reconnect: true,
+            reconnect: false,
             max_reconnect_attempts: 5,
+            reconnect_initial_backoff_ms: 500,
+            reconnect_max_backoff_ms: 30_000,
+            max_message_bytes: 1024 * 1024,
         }
     }
 }
@@ -169,6 +180,25 @@ impl WnclConfig {
             "trace" | "debug" | "info" | "warn" | "error"
         ) {
             return Err(bad("logging.level must be trace/debug/info/warn/error"));
+        }
+        let ws = &self.websocket;
+        if ws.heartbeat_interval_secs > 3600 {
+            return Err(bad("websocket.heartbeat_interval_secs must be <= 3600"));
+        }
+        if ws.max_reconnect_attempts > 20 {
+            return Err(bad("websocket.max_reconnect_attempts must be <= 20"));
+        }
+        if ws.reconnect_initial_backoff_ms > ws.reconnect_max_backoff_ms
+            || ws.reconnect_max_backoff_ms > 300_000
+        {
+            return Err(bad(
+                "websocket reconnect backoff must satisfy initial <= max <= 300000 ms",
+            ));
+        }
+        if !(1024..=64 * 1024 * 1024).contains(&ws.max_message_bytes) {
+            return Err(bad(
+                "websocket.max_message_bytes must be within 1024..=67108864",
+            ));
         }
         if self.doh.enabled && !self.doh.endpoint.starts_with("https://") {
             // DoH over plain HTTP would leak every query.

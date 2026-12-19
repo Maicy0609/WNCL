@@ -13,7 +13,7 @@ pub mod error;
 pub mod files;
 pub mod proxy;
 pub mod retry;
-pub(crate) mod websocket;
+pub mod websocket;
 
 pub use client::{CancelToken, Method, WnclClient, WnclRequest, WnclResponse, WnclStreamResponse};
 pub use config::WnclConfig;
@@ -25,3 +25,4 @@ pub use files::{
     DownloadOptions, DownloadReport, MultipartField, MultipartFile, UploadOptions,
     build_multipart_body, download_file, sha256_hex, upload_file_multipart, upload_multipart,
 };
+pub use websocket::{ReconnectPolicy, WnclWebSocket, WsClose, WsMessage, WsOptions};

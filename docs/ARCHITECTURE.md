@@ -47,6 +47,16 @@ MSRV 按最终依赖版本锁定，不一开始追求复杂异步抽象。
 WSS 过代理需在连接层自写 CONNECT 隧道
 （连代理 → CONNECT + Proxy-Authorization → TLS → WS 升级），
 归 `wncl-core` 连接层，不等阶段 3 才发现。
+M6 已落地：`wncl-core::websocket::WnclWebSocket`（自有
+`WsMessage`/`WsOptions`，不泄漏 tokio-tungstenite 类型）经
+CONNECT 隧道（无代理或命中 `NO_PROXY`/loopback 时直连）+
+rustls 系统根 TLS + WS 升级；心跳 ping/pong（由 `recv()` 驱动）
+与 pong 超时、断线重连（默认关、显式启用、次数与指数退避
+有界、发送失败不静默重放）、消息 ID 请求-响应信封
+（`{"id":N,"payload":"..."}`，无关消息缓冲不丢）、消息大小
+限制与关闭握手。`wncl check websocket` 真连已批准 echo 服务
+单次往返验证。WSS 仍只用于已获准的应用消息服务，
+不做任意转发。
 
 ## 统一 API
 
