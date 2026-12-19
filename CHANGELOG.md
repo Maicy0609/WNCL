@@ -44,6 +44,14 @@ Added / Changed / Fixed / Security 分节（无内容的小节省略）。
   `wncl completions <bash|zsh|fish|powershell|elvish>`
   （clap_complete）、`--help` 环境变量清单补全
 
+- M4 Git/GitHub 适配器：Git HTTPS 调系统 git（clone/fetch/pull/
+  push/status/ls-remote/rev-parse，命令构造可 dry-run 单测），
+  代理与 token 只经子进程环境注入（GIT_CONFIG_* + credential
+  helper 读 WNCL_GIT_TOKEN/GITHUB_TOKEN），不进 argv/URL/日志；
+  ssh:// 与 git@ URL 拒绝并给出 HTTPS 替代，协议白名单只放行
+  https/file。GitHub API 适配器复用 WnclClient：token 环境变量、
+  Accept/API 版本头、403/429 限流映射 RateLimited、Link 分页
+  解析、repo/releases 只读端点，分页 URL 校验防 token 外泄
 - 项目章程 README（定位、架构、能力边界表、路线、安全要求）
 - docs/DEVELOPMENT.md 开发流程与提交规范（继承 fanqie 项目规范）
 - docs/ARCHITECTURE.md 架构设计（模块、统一 API、错误分类、CLI、配置）

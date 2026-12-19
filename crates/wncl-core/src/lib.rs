@@ -13,6 +13,8 @@ pub mod diagnostics;
 pub mod doh;
 pub mod error;
 pub mod files;
+pub mod git;
+pub mod github;
 pub mod mail;
 pub mod proxy;
 pub mod retry;
@@ -30,6 +32,8 @@ pub use files::{
     DownloadOptions, DownloadReport, MultipartField, MultipartFile, UploadOptions,
     build_multipart_body, download_file, sha256_hex, upload_file_multipart, upload_multipart,
 };
+pub use git::GitAdapter;
+pub use github::GitHubClient;
 pub use mail::{MailAdapter, MailMessage, MailReceipt};
 pub use time::{ClockOffset, TimeAdapter, TimeSample};
 pub use websocket::{ReconnectPolicy, WnclWebSocket, WsClose, WsMessage, WsOptions};
