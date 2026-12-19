@@ -32,6 +32,13 @@ Proxy / TLS / Connection Manager（环境代理认证 · TLS · 连接池 · 超
 详细设计见 [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md)，
 开发流程见 [docs/DEVELOPMENT.md](docs/DEVELOPMENT.md)。
 
+## Crate 结构
+
+`wncl-core` 是统一 API 门面；`wncl-transport` 提供客户端/
+代理/CONNECT/WSS/诊断，`wncl-adapters` 提供 DoH/Git/文件/
+时间/邮件/数据库适配器，`wncl-cli` 是命令行。下游可只依赖
+子 crate，见 docs/MIGRATION.md。
+
 ## 能力边界
 
 | 原始应用需求 | WNCL 的替代方案 | 是否等价 |
@@ -72,7 +79,7 @@ Proxy / TLS / Connection Manager（环境代理认证 · TLS · 连接池 · 超
 v0.1 MVP：单一 Rust CLI + 可复用核心库（`wncl-core` + `wncl-cli`；
 transport 与 adapters 先做 core 内的模块，API 稳定后再拆 crate）。
 
-当前状态：M1–M9 已在本地落地（CI 只落盘、未推送，待审核后验证）（统一客户端、诊断、DoH、Git/GitHub、
+当前状态：M1–M11 已在本地落地（CI 只落盘、未推送，待审核后验证）（统一客户端、诊断、DoH、Git/GitHub、
 文件、WSS、时间/邮件/数据库适配器、CLI 补全、CI/质量），
 进度见 [docs/ROADMAP.md](docs/ROADMAP.md)。邮件/数据库适配器
 已按服务商 HTTPS API 形状实现并经本地 mock 验证，真实服务商

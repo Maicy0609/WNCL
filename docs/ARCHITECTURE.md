@@ -41,10 +41,10 @@ HTTPS 必需、明文 HTTP 仅 loopback mock/dev；凭据只读环境变量；
 时间适配器已真测（example.com `Date` 头）；邮件/数据库
 只有本地 mock 实测，真实服务验证待维护者给服务商与凭据。
 
-v0.1 先两个 crate：`wncl-core`（含 transport 与 adapters
-模块）+ `wncl-cli`。API 稳定后再按
-`wncl-transport` / `wncl-adapters` 拆分；Workspace 只是代码
-组织方式，最终可编译成一个 CLI 二进制文件，不拆微服务。
+M11 后四个 crate：`wncl-core`（统一 API 门面）+
+`wncl-transport`（客户端/代理/WSS/诊断）+ `wncl-adapters`
+（应用适配器，依赖 transport）+ `wncl-cli`。Workspace 只是
+代码组织方式，最终可编译成一个 CLI 二进制文件，不拆微服务。
 
 ## 技术栈
 

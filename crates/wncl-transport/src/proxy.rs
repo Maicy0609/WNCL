@@ -51,15 +51,24 @@ impl ProxySettings {
         Self::default()
     }
 
-    pub(crate) fn http_url(&self) -> Option<&str> {
+    /// Raw value may embed credentials: never log it. Exposed
+    /// for sibling WNCL crates (git proxy injection) only.
+    #[doc(hidden)]
+    pub fn http_url(&self) -> Option<&str> {
         self.http_url.as_deref()
     }
 
-    pub(crate) fn https_url(&self) -> Option<&str> {
+    /// Raw value may embed credentials: never log it. Exposed
+    /// for sibling WNCL crates (git proxy injection) only.
+    #[doc(hidden)]
+    pub fn https_url(&self) -> Option<&str> {
         self.https_url.as_deref()
     }
 
-    pub(crate) fn no_proxy(&self) -> Option<&str> {
+    /// Raw value may embed credentials: never log it. Exposed
+    /// for sibling WNCL crates (git proxy injection) only.
+    #[doc(hidden)]
+    pub fn no_proxy(&self) -> Option<&str> {
         self.no_proxy.as_deref()
     }
 
