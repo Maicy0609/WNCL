@@ -10,6 +10,7 @@ pub(crate) mod connect;
 pub mod diagnostics;
 pub mod doh;
 pub mod error;
+pub mod files;
 pub mod proxy;
 pub mod retry;
 pub(crate) mod websocket;
@@ -20,3 +21,7 @@ pub use doh::{
     DnsQuestion, DnsRecord, DnsResponse, DohClient, DohTransport, RecordData, RecordType,
 };
 pub use error::WnclError;
+pub use files::{
+    DownloadOptions, DownloadReport, MultipartField, MultipartFile, UploadOptions,
+    build_multipart_body, download_file, sha256_hex, upload_file_multipart, upload_multipart,
+};

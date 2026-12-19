@@ -30,6 +30,12 @@ pub enum WnclError {
     BodyTooLarge { limit: usize },
     #[error("cancelled")]
     Cancelled,
+    #[error("file I/O error: {0}")]
+    Io(String),
+    #[error("SHA-256 checksum mismatch: expected {expected}, got {actual}")]
+    ChecksumMismatch { expected: String, actual: String },
+    #[error("file exceeds {limit} byte limit")]
+    FileTooLarge { limit: u64 },
     #[error("transport error: {0}")]
     Transport(String),
 }

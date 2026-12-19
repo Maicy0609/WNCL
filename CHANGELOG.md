@@ -7,6 +7,13 @@ Added / Changed / Fixed / Security 分节（无内容的小节省略）。
 
 ### Added
 
+- M5 文件适配器：`wncl-core::files` 流式下载（Range 续传处理
+  206/200/416、SHA-256 校验、进度回调、`.part` 临时文件原子
+  重命名、大小上限、取消保留断点）与手工构造的
+  multipart/form-data 上传（整块组装、大小上限、文件名注入
+  防护），复用 WnclClient 流式 API 且不泄漏 reqwest 类型；
+  本地 mock server 集成测试覆盖续传/校验和不符/multipart
+  线格式
 - 项目章程 README（定位、架构、能力边界表、路线、安全要求）
 - docs/DEVELOPMENT.md 开发流程与提交规范（继承 fanqie 项目规范）
 - docs/ARCHITECTURE.md 架构设计（模块、统一 API、错误分类、CLI、配置）
