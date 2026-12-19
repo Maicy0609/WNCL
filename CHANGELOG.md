@@ -5,10 +5,7 @@ Added / Changed / Fixed / Security 分节（无内容的小节省略）。
 
 ## [Unreleased]
 
-### Fixed
-
-- percent_decode 对非 ASCII 输入 panic（proptest 抓到，proxy 与
-  connect 两处同修并去重）
+## [0.1.0] - 2026-12-20
 
 ### Added
 
@@ -80,3 +77,9 @@ Added / Changed / Fixed / Security 分节（无内容的小节省略）。
 - M1 脚手架：wncl-core（配置、代理脱敏、错误分类、幂等重试、
   WnclClient get/post、基础诊断）与 wncl-cli
   （check / request / config show / diagnose）
+
+### Fixed
+
+- percent_decode 对非 ASCII 输入 panic（proptest 抓到，proxy 与
+  connect 两处同修并去重）
+
