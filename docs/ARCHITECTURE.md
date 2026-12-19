@@ -71,6 +71,22 @@ impl WnclClient {
 - 重试只针对幂等或可重放的请求；POST 可能已在服务端
   执行成功，不得无条件重试。
 
+DoH Adapter（`wncl-core::doh`，M3）是第一个正式 Adapter，
+只调用统一客户端、不自建 Client、不自读代理：
+
+- 双编码：JSON API（`application/dns-json`）与 RFC 8484 wire
+  format（`application/dns-message`，GET `?dns=` base64url 或
+  POST）；wire POST 因 DNS 查询可重放由 Adapter 按统一重试
+  策略重试，其余走客户端的幂等重试。
+- 记录类型 A/AAAA/CNAME/TXT/MX/NS/SOA/PTR/SRV/CAA 结构化
+  解析（含压缩指针），未知类型保留原始 rdata 不丢弃。
+- 内存 TTL 缓存以（规范化域名, 记录类型）为键，过期失效、
+  命中时 TTL 倒计时；NXDOMAIN/空答案不做负缓存。
+- DNS 层失败（端点非 200、报文畸形、SERVFAIL 等 rcode）
+  映射 `DnsError`；NXDOMAIN 是确定性答案、作为响应返回；
+  传输层失败保留原错误分类。默认端点取
+  `config.doh.endpoint`，`wncl check doh` 经 Adapter 真查询。
+
 ## 错误分类
 
 | 错误类型 | 处理策略 |

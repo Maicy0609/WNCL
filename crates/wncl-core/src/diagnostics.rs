@@ -415,22 +415,47 @@ async fn check_doh(client: &WnclClient) -> CheckResult {
     if !cfg.doh.enabled {
         return CheckResult::new("DoH Query", CheckStatus::Unavailable, "disabled in config");
     }
-    let url = format!("{}?name=example.com&type=A", cfg.doh.endpoint);
-    match client
-        .get_with_headers(&url, &[("accept", "application/dns-json")])
-        .await
-    {
-        Ok(resp) if resp.status == 200 => CheckResult::new(
+    // Go through the real adapter so the diagnostic proves the
+    // whole path (encoding, parsing, rcode handling), not just
+    // that the endpoint returns HTTP 200 to something.
+    let doh = match crate::doh::DohClient::new(client.clone()) {
+        Ok(doh) => doh,
+        Err(err) => {
+            return CheckResult::new(
+                "DoH Query",
+                CheckStatus::Fail,
+                redact_text(&err.to_string()),
+            );
+        }
+    };
+    match doh.query("example.com", crate::doh::RecordType::A).await {
+        Ok(resp) if !resp.addresses().is_empty() => CheckResult::new(
             "DoH Query",
             CheckStatus::Pass,
-            format!("{} answered 200", redact_url(&cfg.doh.endpoint)),
+            format!(
+                "{} answered example.com A: {}",
+                redact_url(&cfg.doh.endpoint),
+                resp.addresses()
+                    .iter()
+                    .map(|ip| ip.to_string())
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            ),
         ),
         Ok(resp) => CheckResult::new(
             "DoH Query",
             CheckStatus::Fail,
-            format!("endpoint answered {}", resp.status),
+            format!(
+                "{} answered with no A records (status {})",
+                redact_url(&cfg.doh.endpoint),
+                resp.status
+            ),
         ),
-        Err(err) => CheckResult::new("DoH Query", CheckStatus::Fail, err.to_string()),
+        Err(err) => CheckResult::new(
+            "DoH Query",
+            CheckStatus::Fail,
+            redact_text(&err.to_string()),
+        ),
     }
 }
 
