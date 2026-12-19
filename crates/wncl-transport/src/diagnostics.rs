@@ -421,41 +421,59 @@ async fn check_doh(client: &WnclClient) -> CheckResult {
     if !cfg.doh.enabled {
         return CheckResult::new("DoH Query", CheckStatus::Unavailable, "disabled in config");
     }
-    // Go through the real adapter so the diagnostic proves the
-    // whole path (encoding, parsing, rcode handling), not just
-    // that the endpoint returns HTTP 200 to something.
-    let doh = match crate::doh::DohClient::new(client.clone()) {
-        Ok(doh) => doh,
-        Err(err) => {
-            return CheckResult::new(
-                "DoH Query",
-                CheckStatus::Fail,
-                redact_text(&err.to_string()),
-            );
-        }
+    // Transport-level probe only: the full DoH adapter lives in
+    // wncl-adapters (which depends on this crate, not vice versa),
+    // so diagnostics verify the endpoint with a plain JSON query
+    // and check the answer shape instead of trusting HTTP 200.
+    let sep = if cfg.doh.endpoint.contains('?') {
+        '&'
+    } else {
+        '?'
     };
-    match doh.query("example.com", crate::doh::RecordType::A).await {
-        Ok(resp) if !resp.addresses().is_empty() => CheckResult::new(
-            "DoH Query",
-            CheckStatus::Pass,
-            format!(
-                "{} answered example.com A: {}",
-                redact_url(&cfg.doh.endpoint),
-                resp.addresses()
-                    .iter()
-                    .map(|ip| ip.to_string())
-                    .collect::<Vec<_>>()
-                    .join(", ")
-            ),
-        ),
+    let url = format!("{}{sep}name=example.com&type=A", cfg.doh.endpoint);
+    match client
+        .get_with_headers(&url, &[("accept", "application/dns-json")])
+        .await
+    {
+        Ok(resp) if resp.status == 200 => {
+            let answers: Vec<String> = resp
+                .json()
+                .ok()
+                .and_then(|v| v.get("Answer").and_then(|a| a.as_array()).cloned())
+                .unwrap_or_default()
+                .iter()
+                .filter_map(|a| a.get("data").and_then(|d| d.as_str()).map(str::to_string))
+                .collect();
+            let status_ok = resp
+                .json()
+                .ok()
+                .and_then(|v| v.get("Status").and_then(|x| x.as_u64()))
+                == Some(0);
+            if answers.is_empty() || !status_ok {
+                CheckResult::new(
+                    "DoH Query",
+                    CheckStatus::Fail,
+                    format!(
+                        "{} answered with no A records",
+                        redact_url(&cfg.doh.endpoint)
+                    ),
+                )
+            } else {
+                CheckResult::new(
+                    "DoH Query",
+                    CheckStatus::Pass,
+                    format!(
+                        "{} answered example.com A: {}",
+                        redact_url(&cfg.doh.endpoint),
+                        answers.join(", ")
+                    ),
+                )
+            }
+        }
         Ok(resp) => CheckResult::new(
             "DoH Query",
             CheckStatus::Fail,
-            format!(
-                "{} answered with no A records (status {})",
-                redact_url(&cfg.doh.endpoint),
-                resp.status
-            ),
+            format!("endpoint answered {}", resp.status),
         ),
         Err(err) => CheckResult::new(
             "DoH Query",

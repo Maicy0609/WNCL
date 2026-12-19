@@ -5,6 +5,13 @@ Added / Changed / Fixed / Security 分节（无内容的小节省略）。
 
 ## [Unreleased]
 
+### Changed
+
+- M11 crate 拆分：wncl-transport（客户端/代理/CONNECT/WSS/
+  诊断）+ wncl-adapters（DoH/Git/文件/时间/邮件/数据库），
+  wncl-core 保留统一 API 门面，原路径不变；新增
+  docs/SEMVER.md 与 docs/MIGRATION.md
+
 ## [0.1.0] - 2026-12-20
 
 ### Added

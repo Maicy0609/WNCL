@@ -1,0 +1,19 @@
+[package]
+name = "wncl-adapters"
+description = "WNCL application adapters: DoH, Git/GitHub, files, time, mail, database"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+base64 = "0.23.1"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1.0.157"
+sha2 = "0.10"
+tokio = { version = "1.54.2", features = ["time", "net", "io-util", "sync", "macros", "rt", "fs", "process"] }
+tracing = "0.1.45"
+wncl-transport = { path = "../wncl-transport", version = "0.1.0" }
