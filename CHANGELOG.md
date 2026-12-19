@@ -5,7 +5,17 @@ Added / Changed / Fixed / Security 分节（无内容的小节省略）。
 
 ## [Unreleased]
 
+### Fixed
+
+- percent_decode 对非 ASCII 输入 panic（proptest 抓到，proxy 与
+  connect 两处同修并去重）
+
 ### Added
+
+- M9 CI/质量：GitHub Actions CI（fmt/clippy/test/e2e/audit/MSRV，
+  工具链 1.100.1 同步，只落盘未推送）、proptest 属性测试
+  （脱敏不泄密、配置/脱敏解析不 panic）、API 示例
+  （basic/doh）、CLI 新增 doh/time 子命令
 
 - M5 文件适配器：`wncl-core::files` 流式下载（Range 续传处理
   206/200/416、SHA-256 校验、进度回调、`.part` 临时文件原子

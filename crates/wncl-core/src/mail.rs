@@ -283,10 +283,8 @@ fn extract_message_id(body: &[u8]) -> Option<String> {
                 }
             }
         }
-        if found {
-            if let Some(id) = cur.as_str() {
-                return Some(id.to_string());
-            }
+        if found && let Some(id) = cur.as_str() {
+            return Some(id.to_string());
         }
     }
     None

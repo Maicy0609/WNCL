@@ -72,6 +72,12 @@ Proxy / TLS / Connection Manager（环境代理认证 · TLS · 连接池 · 超
 v0.1 MVP：单一 Rust CLI + 可复用核心库（`wncl-core` + `wncl-cli`；
 transport 与 adapters 先做 core 内的模块，API 稳定后再拆 crate）。
 
+当前状态：M1–M9 已在本地落地（CI 只落盘、未推送，待审核后验证）（统一客户端、诊断、DoH、Git/GitHub、
+文件、WSS、时间/邮件/数据库适配器、CLI 补全、CI/质量），
+进度见 [docs/ROADMAP.md](docs/ROADMAP.md)。邮件/数据库适配器
+已按服务商 HTTPS API 形状实现并经本地 mock 验证，真实服务商
+凭据到位后还需真测；能力边界表不变。
+
 ## 安全
 
 - 代理密码、API Token 不写入示例配置、日志或诊断报告；

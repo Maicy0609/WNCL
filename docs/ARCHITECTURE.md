@@ -147,6 +147,9 @@ DoH Adapter（`wncl-core::doh`，M3）是第一个正式 Adapter，
 | `wncl check doh` | DoH 查询测试 |
 | `wncl request URL` | 通过 WNCL 发送 HTTP 请求 |
 | `wncl config show` | 查看脱敏后的配置（含来源路径） |
+| `wncl doh NAME` | DoH 查询（WNCL 内部） |
+| `wncl time [URL]` | HTTPS Date 头时间采样 |
+| `wncl completions SHELL` | shell 补全脚本 |
 | `wncl diagnose` | 生成完整诊断报告（`--format md\|json`，`--output PATH` 落盘、拒绝覆盖） |
 | `wncl completions <shell>` | 输出 shell 补全脚本（bash/zsh/fish/powershell/elvish） |
 

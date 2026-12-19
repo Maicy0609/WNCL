@@ -151,12 +151,12 @@ impl TableQuery {
         for (column, _) in &self.filters {
             check_identifier(column, "column")?;
         }
-        if let Some(limit) = self.limit {
-            if limit == 0 || limit > MAX_LIMIT {
-                return Err(WnclError::InvalidConfig(format!(
-                    "limit must be 1..={MAX_LIMIT}"
-                )));
-            }
+        if let Some(limit) = self.limit
+            && (limit == 0 || limit > MAX_LIMIT)
+        {
+            return Err(WnclError::InvalidConfig(format!(
+                "limit must be 1..={MAX_LIMIT}"
+            )));
         }
         Ok(())
     }
