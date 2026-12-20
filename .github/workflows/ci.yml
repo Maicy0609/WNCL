@@ -63,6 +63,33 @@ jobs:
           ./target/debug/wncl check
           test $? -le 1
 
+  windows:
+    if: github.event_name != 'schedule'
+    name: windows test + build
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: 1.100.1
+      - run: cargo test --workspace --locked
+      - run: cargo build --locked -p wncl-cli
+      # Windows binary carries the .exe suffix; smoke the same
+      # surface as the ubuntu e2e job.
+      - run: .\target\debug\wncl.exe --help
+      - run: .\target\debug\wncl.exe config show
+      - run: .\target\debug\wncl.exe completions powershell > $null
+      - name: check must not crash (exit 0 or 1)
+        shell: pwsh
+        run: |
+          & .\target\debug\wncl.exe check
+          if ($LASTEXITCODE -gt 1) { exit 1 }
+      - uses: actions/upload-artifact@v4
+        with:
+          name: wncl-windows-debug
+          path: target/debug/wncl.exe
+          if-no-files-found: error
+
   audit:
     name: cargo audit
     runs-on: ubuntu-latest
