@@ -2249,6 +2249,7 @@ name = "wncl-adapters"
 version = "0.1.0"
 dependencies = [
  "base64",
+ "idna",
  "serde",
  "serde_json",
  "sha2",
