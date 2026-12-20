@@ -20,8 +20,9 @@
 | M7 | `feat/time-mail-db-adapters` | 时间 API、邮件服务商 HTTPS API、托管数据库 REST/Data API 三个 P2 适配器 | 各自真实服务实测（邮件/数据库需维护者给服务商与凭据） | ✅ |
 | M8 | `feat/cli-complete` | 配置文件自动发现、diagnose 报告导出、退出码规范、shell 补全 | CLI 命令表全部落地 | ✅ |
 | M9 | `chore/ci-quality` | GitHub CI（fmt/clippy/test/e2e/audit）、cargo audit、配置与脱敏 fuzz、MSRV 验证、API 文档与示例 | 本地门禁全绿、audit 本地核查；CI 全绿待推送后验证 | ✅ |
-| M10 | `release/v0.1.0` | 本地 release 分支、CHANGELOG 归档、本地 tag、Linux 二进制+源码包（GitHub 建仓/推送/Release 待维护者审核，Windows 交叉编译待工具链） | 本地 v0.1.0 就绪 | ✅ |
+| M10 | `release/v0.1.0` | 本地 release 分支、CHANGELOG 归档、本地 tag、Linux 二进制+源码包（GitHub 建仓/推送/Release 待维护者审核） | 本地 v0.1.0 就绪 | ✅ |
 | M11 | `refactor/crate-split` | API 稳定后拆 `wncl-transport`/`wncl-adapters`、semver 承诺、迁移指南 | 下游项目可直接依赖 | ✅ |
+| — | `chore/ci-windows-release` | CI Windows job（test+build+`.exe` 冒烟+artifact）、tag 触发的 release workflow（Linux/Windows/macOS 二进制+源码包+SHA-256+草稿 Release） | 本地 YAML 校验+门禁全绿；CI/Release 实跑待推送后验证 | ✅ |
 
 口径：
 

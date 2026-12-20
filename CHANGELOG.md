@@ -5,6 +5,15 @@ Added / Changed / Fixed / Security 分节（无内容的小节省略）。
 
 ## [Unreleased]
 
+### Added
+
+- CI 新增 Windows job（windows-latest，工具链 1.100.1 同步：
+  `cargo test --workspace --locked` + 构建 wncl-cli、`.exe`
+  冒烟、上传 wncl.exe artifact）；新增 tag `v*` 触发的
+  release workflow（Linux/Windows/macOS arm64 矩阵构建
+  release 二进制 + 源码包、SHA-256 校验、草稿 GitHub
+  Release，`contents: write` 仅 release job）
+
 ### Changed
 
 - M11 crate 拆分：wncl-transport（客户端/代理/CONNECT/WSS/
