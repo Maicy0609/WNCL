@@ -111,8 +111,15 @@ DoH Adapter（`wncl-core::doh`，M3）是第一个正式 Adapter，
   策略重试，其余走客户端的幂等重试。
 - 记录类型 A/AAAA/CNAME/TXT/MX/NS/SOA/PTR/SRV/CAA 结构化
   解析（含压缩指针），未知类型保留原始 rdata 不丢弃。
-- 内存 TTL 缓存以（规范化域名, 记录类型）为键，过期失效、
-  命中时 TTL 倒计时；NXDOMAIN/空答案不做负缓存。
+- 内存 TTL 缓存以（规范化域名, 记录类型, DO, CD）为键，
+  过期失效、命中时 TTL 倒计时；NXDOMAIN/NODATA 按
+  RFC 2308 负缓存（min(SOA TTL, SOA minimum)，无 SOA 用
+  可配短默认，上限 1h）。
+- EDNS0：wire 查询带 OPT（UDP payload size 默认 1232、
+  DO bit 可配），JSON 查询带 `cd`/`do` 参数；响应 OPT
+  （扩展 RCODE/版本/DO）与 AD/CD 位透传到 `DnsResponse`，
+  不做本地 DNSSEC 验证。Unicode 域名经 UTS #46 IDNA
+  转 punycode 后查询。
 - DNS 层失败（端点非 200、报文畸形、SERVFAIL 等 rcode）
   映射 `DnsError`；NXDOMAIN 是确定性答案、作为响应返回；
   传输层失败保留原错误分类。默认端点取

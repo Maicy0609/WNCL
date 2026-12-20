@@ -55,6 +55,9 @@ Proxy / TLS / Connection Manager（环境代理认证 · TLS · 连接池 · 超
 注意：
 
 - DoH Adapter 只负责 WNCL 自己的 DNS 查询，不接管操作系统 DNS。
+  支持 EDNS0（OPT/DO）、DNSSEC AD/CD 标志透传（不做本地
+  验证，AD 只代表解析器断言）、RFC 2308 负缓存与 IDNA
+  Unicode 域名转 punycode。
 - 数据库、邮件等适配器必须有对应服务商的 HTTPS API，
   不能把 HTTPS 当成通用协议转换器。
 - WebSocket 长连接仅用于已获准的应用消息服务，

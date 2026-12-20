@@ -5,7 +5,28 @@ Added / Changed / Fixed / Security 分节（无内容的小节省略）。
 
 ## [Unreleased]
 
+### Added
+
+- DoH EDNS0/DNSSEC/负缓存/IDNA（`feat/doh-edns-idna`）：
+  wire 查询带 OPT 记录（UDP payload size 可配、默认 1232，
+  DO bit 可配），JSON 查询带 `cd`/`do` 参数；响应 OPT 解析为
+  `DnsResponse::edns`（扩展 RCODE 折入 `status`），AD/CD 位
+  透传；NXDOMAIN/NODATA 按 RFC 2308 负缓存（min(SOA TTL,
+  SOA minimum)，无 SOA 用可配短默认 60s，上限 1h，可关）；
+  Unicode 域名经 UTS #46 IDNA 转 punycode 再查询（`idna`
+  1.1.0，原已在依赖树中经 `url` 引入，现为 wncl-adapters
+  直接依赖，Cargo.lock 锁定）。新增 `DohQueryOptions`/
+  `EdnsInfo`/`RecordType::Opt`/`encode_wire_query_with_options`
+  与 `DohClient::with_dnssec_ok` 等 builder
+
 ### Changed
+
+- DoH 行为变更：wire 查询默认带 EDNS0 OPT、JSON 查询默认带
+  `cd=0&do=0`、负答案默认缓存（此前不缓存）、Unicode 域名
+  不再报错而是转 punycode。`encode_wire_query` 字节不变
+  （无 EDNS 的兼容入口）。`DnsResponse` 新增 `edns` 字段、
+  `RecordType` 新增 `Opt` 变体：结构体字面量构造与穷尽
+  match 需补齐，见 docs/MIGRATION.md
 
 - M11 crate 拆分：wncl-transport（客户端/代理/CONNECT/WSS/
   诊断）+ wncl-adapters（DoH/Git/文件/时间/邮件/数据库），

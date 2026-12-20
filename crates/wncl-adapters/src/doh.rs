@@ -15,8 +15,21 @@
 //! classification stay unified.
 //!
 //! Names are normalised to lowercase without a trailing dot (the
-//! root is `"."`). Non-ASCII names must be passed as punycode;
-//! silently applying IDNA rules here would hide caller bugs.
+//! root is `"."`). Unicode names are converted to punycode
+//! (`xn--…`) with UTS #46 IDNA processing (the `idna` crate,
+//! MIT OR Apache-2.0, already in the dependency tree via `url`)
+//! before querying, so `münchen.de` and `xn--mnchen-3ya.de` are
+//! the same query and the same cache key.
+//!
+//! EDNS0 (RFC 6891): wire-format queries carry an OPT record
+//! advertising a UDP payload size and the DNSSEC OK (DO) bit;
+//! the JSON API sends the equivalent `do`/`cd` parameters. The
+//! response OPT (extended RCODE, version, DO) is surfaced as
+//! [`DnsResponse::edns`], and the header AD/CD bits as
+//! [`DnsResponse::authenticated_data`] /
+//! [`DnsResponse::checking_disabled`]. This adapter does not
+//! validate DNSSEC itself: AD is the resolver's assertion, only
+//! as trustworthy as the HTTPS endpoint.
 //!
 //! Error policy: DNS-layer failures (non-200 from the endpoint,
 //! malformed answers, error rcodes other than NXDOMAIN) map to
@@ -24,7 +37,10 @@
 //! category (proxy auth, rate limiting, TLS, ...) because retry and
 //! reporting policy depend on that distinction. NXDOMAIN is a
 //! definitive answer, not a failure, so it returns a response with
-//! `status == 3` and no answers.
+//! `status == 3` and no answers. Negative answers (NXDOMAIN and
+//! NODATA) are cached per RFC 2308: for `min(SOA TTL, SOA
+//! minimum)` when the authority section carries an SOA, else a
+//! short configurable default.
 
 use std::collections::HashMap;
 use std::fmt;
@@ -55,6 +71,11 @@ pub enum RecordType {
     Ptr,
     Srv,
     Caa,
+    /// EDNS0 OPT pseudo-record (RFC 6891). In responses it is
+    /// extracted into [`DnsResponse::edns`] instead of appearing
+    /// in `additionals`; the variant exists so the type code
+    /// round-trips and stray OPTs elsewhere stay representable.
+    Opt,
     Unknown(u16),
 }
 
@@ -71,6 +92,7 @@ impl RecordType {
             RecordType::Aaaa => 28,
             RecordType::Srv => 33,
             RecordType::Caa => 257,
+            RecordType::Opt => 41,
             RecordType::Unknown(code) => *code,
         }
     }
@@ -86,6 +108,7 @@ impl RecordType {
             16 => RecordType::Txt,
             28 => RecordType::Aaaa,
             33 => RecordType::Srv,
+            41 => RecordType::Opt,
             257 => RecordType::Caa,
             other => RecordType::Unknown(other),
         }
@@ -105,6 +128,7 @@ impl RecordType {
             RecordType::Ptr => "PTR".into(),
             RecordType::Srv => "SRV".into(),
             RecordType::Caa => "CAA".into(),
+            RecordType::Opt => "OPT".into(),
             RecordType::Unknown(code) => format!("TYPE{code}"),
         }
     }
@@ -123,6 +147,7 @@ impl RecordType {
             "PTR" => Some(RecordType::Ptr),
             "SRV" => Some(RecordType::Srv),
             "CAA" => Some(RecordType::Caa),
+            "OPT" => Some(RecordType::Opt),
             _ => None,
         };
         if let Some(rt) = known {
@@ -205,6 +230,24 @@ pub struct DnsRecord {
     pub data: RecordData,
 }
 
+/// EDNS0 parameters from a response's OPT record (RFC 6891
+/// §6.1). The JSON API has no OPT, so JSON responses carry
+/// `edns: None` and only the AD/CD header bits.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct EdnsInfo {
+    /// Requestor's UDP payload size from the OPT CLASS field
+    /// (in a response: the responder's advertised size).
+    pub udp_payload_size: u16,
+    /// EDNS version (0 for RFC 6891).
+    pub version: u8,
+    /// DNSSEC OK (DO) bit: the responder will include DNSSEC
+    /// records (RRSIG/NSEC/…) in answers.
+    pub dnssec_ok: bool,
+    /// Upper 8 bits of the extended RCODE; already folded into
+    /// [`DnsResponse::status`], kept here for diagnostics.
+    pub extended_rcode: u8,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DnsQuestion {
     pub name: String,
@@ -221,8 +264,13 @@ pub struct DnsResponse {
     pub truncated: bool,
     pub recursion_desired: bool,
     pub recursion_available: bool,
+    /// AD bit: the resolver asserts the answer was DNSSEC
+    /// validated. Trust it only as far as the endpoint.
     pub authenticated_data: bool,
+    /// CD bit: checking was disabled for this query.
     pub checking_disabled: bool,
+    /// EDNS0 OPT from the response (wire format only).
+    pub edns: Option<EdnsInfo>,
     pub question: Option<DnsQuestion>,
     pub answers: Vec<DnsRecord>,
     pub authorities: Vec<DnsRecord>,
@@ -232,6 +280,17 @@ pub struct DnsResponse {
 impl DnsResponse {
     pub fn is_nxdomain(&self) -> bool {
         self.status == 3
+    }
+
+    /// NODATA: the name exists but has no records of the asked
+    /// type (NOERROR with an empty answer section, RFC 2308).
+    /// A CNAME-only answer is not NODATA.
+    pub fn is_nodata(&self) -> bool {
+        self.status == 0 && self.answers.is_empty()
+    }
+
+    pub fn is_negative(&self) -> bool {
+        self.is_nxdomain() || self.is_nodata()
     }
 
     pub fn answers_of(&self, record_type: RecordType) -> impl Iterator<Item = &DnsRecord> {
@@ -258,6 +317,76 @@ impl DnsResponse {
     fn min_answer_ttl(&self) -> Option<u32> {
         self.answers.iter().map(|r| r.ttl).min()
     }
+
+    /// How long this response may be cached, if at all.
+    /// Positive answers live for their shortest answer TTL.
+    /// Negative answers follow RFC 2308: `min(SOA TTL, SOA
+    /// minimum)` from the authority section, capped so a zone
+    /// cannot pin a stale NXDOMAIN for days; without an SOA the
+    /// caller's short default applies (0 disables that
+    /// fallback). A computed lifetime of 0 means do not cache.
+    fn cache_lifetime(
+        &self,
+        negative_caching: bool,
+        default_negative_ttl: Duration,
+    ) -> Option<Duration> {
+        if self.is_negative() {
+            if !negative_caching {
+                return None;
+            }
+            let soa = self.authorities.iter().find_map(|r| match &r.data {
+                RecordData::Soa { minimum, .. } => Some((r.ttl, *minimum)),
+                _ => None,
+            });
+            let lifetime = match soa {
+                Some((ttl, minimum)) => Duration::from_secs(u64::from(ttl.min(minimum))),
+                None => default_negative_ttl,
+            };
+            let lifetime = lifetime.min(MAX_NEGATIVE_CACHE_TTL);
+            return (!lifetime.is_zero()).then_some(lifetime);
+        }
+        if self.status != 0 {
+            return None;
+        }
+        match self.min_answer_ttl() {
+            // TTL 0 means "do not cache" (RFC 1035).
+            Some(ttl) if ttl > 0 => Some(Duration::from_secs(u64::from(ttl)).min(MAX_CACHE_TTL)),
+            _ => None,
+        }
+    }
+}
+
+/// Per-query EDNS/DNSSEC options for [`DohClient`] and
+/// [`encode_wire_query_with_options`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DohQueryOptions {
+    /// Send an EDNS0 OPT record in wire-format queries. The
+    /// JSON API has no OPT; this only affects wire transports.
+    pub edns_enabled: bool,
+    /// UDP payload size advertised in the OPT CLASS field.
+    /// Clamped to 512..=4096 when encoding: below 512 is
+    /// meaningless (RFC 6891 §6.2.3) and huge values invite
+    /// fragmentation on the resolver's upstream path. 1232 is
+    /// the DNS Flag Day 2020 recommendation.
+    pub edns_udp_payload_size: u16,
+    /// DNSSEC OK: ask for DNSSEC records (RRSIG etc.) — the DO
+    /// bit in OPT, `do=1` in the JSON API. Off by default
+    /// because RRSIGs bloat every answer.
+    pub dnssec_ok: bool,
+    /// Checking Disabled: ask the resolver not to validate
+    /// DNSSEC — the CD header bit, `cd=1` in the JSON API.
+    pub checking_disabled: bool,
+}
+
+impl Default for DohQueryOptions {
+    fn default() -> Self {
+        Self {
+            edns_enabled: true,
+            edns_udp_payload_size: 1232,
+            dnssec_ok: false,
+            checking_disabled: false,
+        }
+    }
 }
 
 /// How queries are encoded on the HTTPS request.
@@ -282,6 +411,13 @@ const DEFAULT_CACHE_CAPACITY: usize = 1024;
 /// day-old answer in a long-lived process is a debugging trap, and
 /// `Instant + Duration` must never overflow on a hostile TTL.
 const MAX_CACHE_TTL: Duration = Duration::from_secs(24 * 60 * 60);
+/// Cap negative caching at an hour even if a zone's SOA allows
+/// longer: a name created right after an NXDOMAIN should not
+/// stay invisible to a long-lived process all day.
+const MAX_NEGATIVE_CACHE_TTL: Duration = Duration::from_secs(60 * 60);
+/// Negative-cache lifetime when the authority section has no
+/// SOA to derive one from (some JSON providers omit it).
+const DEFAULT_NEGATIVE_CACHE_TTL: Duration = Duration::from_secs(60);
 
 struct CacheEntry {
     response: DnsResponse,
@@ -289,12 +425,24 @@ struct CacheEntry {
     expires_at: Instant,
 }
 
-/// In-memory TTL cache keyed by (normalised name, record type).
-/// Only positive answers are cached: negative caching needs SOA
-/// minimum-TTL semantics that differ between the JSON and wire
-/// encodings, and guessing would serve stale NXDOMAINs.
+/// In-memory TTL cache keyed by (normalised name, record type,
+/// DO, CD): an answer fetched without DNSSEC records must not
+/// serve a later DO=1 query, and a CD=1 answer was explicitly
+/// not validated. Positive and negative (RFC 2308) answers are
+/// both cached; see [`DnsResponse::cache_lifetime`].
+type CacheKey = (String, RecordType, bool, bool);
+
+/// Everything [`DnsCache::put`] needs to decide a lifetime,
+/// bundled so the call stays readable.
+#[derive(Clone, Copy)]
+struct CachePolicy {
+    options: DohQueryOptions,
+    negative_caching: bool,
+    default_negative_ttl: Duration,
+}
+
 struct DnsCache {
-    entries: HashMap<(String, RecordType), CacheEntry>,
+    entries: HashMap<CacheKey, CacheEntry>,
     capacity: usize,
 }
 
@@ -306,8 +454,14 @@ impl DnsCache {
         }
     }
 
-    fn get(&mut self, name: &str, record_type: RecordType, now: Instant) -> Option<DnsResponse> {
-        let key = (name.to_string(), record_type);
+    fn get(
+        &mut self,
+        name: &str,
+        record_type: RecordType,
+        options: DohQueryOptions,
+        now: Instant,
+    ) -> Option<DnsResponse> {
+        let key = cache_key(name, record_type, options);
         let entry = self.entries.get(&key)?;
         if now >= entry.expires_at {
             self.entries.remove(&key);
@@ -330,23 +484,27 @@ impl DnsCache {
         Some(response)
     }
 
-    fn put(&mut self, name: &str, record_type: RecordType, response: DnsResponse, now: Instant) {
+    fn put(
+        &mut self,
+        name: &str,
+        record_type: RecordType,
+        policy: CachePolicy,
+        response: DnsResponse,
+        now: Instant,
+    ) {
         if self.capacity == 0 {
             return;
         }
-        let Some(ttl) = response.min_answer_ttl() else {
-            return; // NXDOMAIN / NODATA: not cached, see type docs.
+        let Some(lifetime) =
+            response.cache_lifetime(policy.negative_caching, policy.default_negative_ttl)
+        else {
+            return;
         };
-        if ttl == 0 {
-            return; // TTL 0 means "do not cache" (RFC 1035).
-        }
-        let lifetime = Duration::from_secs(u64::from(ttl)).min(MAX_CACHE_TTL);
         let Some(expires_at) = now.checked_add(lifetime) else {
             return;
         };
-        if self.entries.len() >= self.capacity
-            && !self.entries.contains_key(&(name.to_string(), record_type))
-        {
+        let key = cache_key(name, record_type, policy.options);
+        if self.entries.len() >= self.capacity && !self.entries.contains_key(&key) {
             // Prefer dropping expired entries; only evict a live
             // one (the oldest) when everything is still fresh.
             self.entries.retain(|_, e| e.expires_at > now);
@@ -361,7 +519,7 @@ impl DnsCache {
             }
         }
         self.entries.insert(
-            (name.to_string(), record_type),
+            key,
             CacheEntry {
                 response,
                 inserted_at: now,
@@ -369,6 +527,15 @@ impl DnsCache {
             },
         );
     }
+}
+
+fn cache_key(name: &str, record_type: RecordType, options: DohQueryOptions) -> CacheKey {
+    (
+        name.to_string(),
+        record_type,
+        options.dnssec_ok,
+        options.checking_disabled,
+    )
 }
 
 /// DoH adapter bound to one endpoint and the shared client.
@@ -381,6 +548,9 @@ pub struct DohClient {
     client: WnclClient,
     endpoint: String,
     transport: DohTransport,
+    options: DohQueryOptions,
+    negative_caching: bool,
+    default_negative_ttl: Duration,
     cache: Mutex<DnsCache>,
 }
 
@@ -391,6 +561,7 @@ impl fmt::Debug for DohClient {
         f.debug_struct("DohClient")
             .field("endpoint", &redact_url(&self.endpoint))
             .field("transport", &self.transport)
+            .field("options", &self.options)
             .field("cache_len", &self.cache_len())
             .finish_non_exhaustive()
     }
@@ -417,6 +588,9 @@ impl DohClient {
             client,
             endpoint,
             transport: DohTransport::default(),
+            options: DohQueryOptions::default(),
+            negative_caching: true,
+            default_negative_ttl: DEFAULT_NEGATIVE_CACHE_TTL,
             cache: Mutex::new(DnsCache::new(DEFAULT_CACHE_CAPACITY)),
         })
     }
@@ -433,6 +607,53 @@ impl DohClient {
     /// Cache capacity in entries; 0 disables caching.
     pub fn with_cache_capacity(mut self, capacity: usize) -> Self {
         self.cache = Mutex::new(DnsCache::new(capacity));
+        self
+    }
+
+    /// Replace all EDNS/DNSSEC query options at once.
+    pub fn with_options(mut self, options: DohQueryOptions) -> Self {
+        self.options = options;
+        self
+    }
+
+    pub fn set_options(&mut self, options: DohQueryOptions) {
+        self.options = options;
+    }
+
+    pub fn options(&self) -> DohQueryOptions {
+        self.options
+    }
+
+    /// Ask for DNSSEC records (DO bit / JSON `do=1`).
+    pub fn with_dnssec_ok(mut self, dnssec_ok: bool) -> Self {
+        self.options.dnssec_ok = dnssec_ok;
+        self
+    }
+
+    /// Disable resolver-side DNSSEC checking (CD bit / `cd=1`).
+    pub fn with_checking_disabled(mut self, checking_disabled: bool) -> Self {
+        self.options.checking_disabled = checking_disabled;
+        self
+    }
+
+    /// UDP payload size advertised in the EDNS0 OPT record
+    /// (clamped to 512..=4096).
+    pub fn with_edns_udp_payload_size(mut self, size: u16) -> Self {
+        self.options.edns_udp_payload_size = size.clamp(512, 4096);
+        self
+    }
+
+    /// Enable/disable RFC 2308 negative caching (on by default).
+    pub fn with_negative_caching(mut self, enabled: bool) -> Self {
+        self.negative_caching = enabled;
+        self
+    }
+
+    /// Fallback negative-cache lifetime when a negative answer
+    /// carries no SOA. Zero disables only that fallback;
+    /// SOA-derived lifetimes still apply.
+    pub fn with_default_negative_ttl(mut self, ttl: Duration) -> Self {
+        self.default_negative_ttl = ttl;
         self
     }
 
@@ -469,7 +690,10 @@ impl DohClient {
         record_type: RecordType,
     ) -> Result<DnsResponse, WnclError> {
         let name = normalize_name(name)?;
-        if let Some(cached) = self.lock_cache().get(&name, record_type, Instant::now()) {
+        if let Some(cached) =
+            self.lock_cache()
+                .get(&name, record_type, self.options, Instant::now())
+        {
             return Ok(cached);
         }
         self.fetch_and_cache(&name, record_type).await
@@ -505,17 +729,34 @@ impl DohClient {
                 question.name, question.record_type
             )));
         }
-        self.lock_cache()
-            .put(name, record_type, response.clone(), Instant::now());
+        self.lock_cache().put(
+            name,
+            record_type,
+            CachePolicy {
+                options: self.options,
+                negative_caching: self.negative_caching,
+                default_negative_ttl: self.default_negative_ttl,
+            },
+            response.clone(),
+            Instant::now(),
+        );
         Ok(response)
     }
 
     async fn fetch(&self, name: &str, record_type: RecordType) -> Result<DnsResponse, WnclError> {
         match self.transport {
             DohTransport::Json => {
+                // cd/do are always sent explicitly (0 or 1) so
+                // the request on the wire matches the configured
+                // options instead of provider defaults.
                 let url = append_query(
                     &self.endpoint,
-                    &[("name", name.to_string()), ("type", record_type.name())],
+                    &[
+                        ("name", name.to_string()),
+                        ("type", record_type.name()),
+                        ("cd", bool_param(self.options.checking_disabled)),
+                        ("do", bool_param(self.options.dnssec_ok)),
+                    ],
                 );
                 let resp = self
                     .client
@@ -527,7 +768,7 @@ impl DohClient {
                 parse_json_response(&resp.body)
             }
             DohTransport::WireGet => {
-                let query = encode_wire_query(name, record_type)?;
+                let query = encode_wire_query_with_options(name, record_type, self.options)?;
                 let encoded = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(&query);
                 let url = append_query(&self.endpoint, &[("dns", encoded)]);
                 let resp = self
@@ -549,7 +790,7 @@ impl DohClient {
         name: &str,
         record_type: RecordType,
     ) -> Result<DnsResponse, WnclError> {
-        let query = encode_wire_query(name, record_type)?;
+        let query = encode_wire_query_with_options(name, record_type, self.options)?;
         // The unified client never retries POST because a generic
         // POST may have side effects; a DNS query is replayable by
         // definition, so the adapter applies the same retry policy
@@ -603,6 +844,10 @@ impl DohClient {
     }
 }
 
+fn bool_param(value: bool) -> String {
+    if value { "1".into() } else { "0".into() }
+}
+
 fn validate_endpoint(endpoint: &str) -> Result<(), WnclError> {
     let bad = |msg: &str| WnclError::InvalidConfig(format!("doh endpoint: {msg}"));
     if endpoint.chars().any(char::is_whitespace) || endpoint.contains('#') {
@@ -639,37 +884,46 @@ fn is_loopback_host(host: &str) -> bool {
         || bare.parse::<IpAddr>().is_ok_and(|ip| ip.is_loopback())
 }
 
-/// Validate and normalise a query name: lowercase, no trailing
-/// dot, root as `"."`.
+/// Validate and normalise a query name: lowercase ASCII
+/// (punycode for Unicode names), no trailing dot, root as `"."`.
+/// Unicode input goes through UTS #46 IDNA processing via the
+/// `idna` crate (MIT OR Apache-2.0; already in the dependency
+/// tree through `url`, pinned in Cargo.lock) — hand-rolling
+/// punycode + nameprep mapping would inevitably diverge from
+/// what resolvers accept.
 pub fn normalize_name(name: &str) -> Result<String, WnclError> {
     let trimmed = name.trim();
     if trimmed == "." {
         return Ok(".".into());
     }
-    let bare = trimmed.strip_suffix('.').unwrap_or(trimmed);
+    // IDNA also treats U+3002/U+FF0E/U+FF61 as label separators,
+    // so a trailing one is a trailing dot too.
+    let bare = trimmed
+        .strip_suffix(['.', '\u{3002}', '\u{ff0e}', '\u{ff61}'])
+        .unwrap_or(trimmed);
     if bare.is_empty() {
         return Err(WnclError::DnsError("empty DNS name".into()));
     }
-    if bare.len() > 253 {
+    let ascii = if bare.is_ascii() {
+        bare.to_string()
+    } else {
+        idna_to_ascii(bare)?
+    };
+    if ascii.len() > 253 {
         return Err(WnclError::DnsError(format!(
-            "DNS name too long ({} > 253): {bare}",
-            bare.len()
+            "DNS name too long ({} > 253): {ascii}",
+            ascii.len()
         )));
     }
-    if !bare.is_ascii() {
-        return Err(WnclError::DnsError(format!(
-            "DNS name must be ASCII/punycode, got {bare:?}"
-        )));
-    }
-    for label in bare.split('.') {
+    for label in ascii.split('.') {
         if label.is_empty() {
             return Err(WnclError::DnsError(format!(
-                "DNS name has an empty label: {bare}"
+                "DNS name has an empty label: {ascii}"
             )));
         }
         if label.len() > 63 {
             return Err(WnclError::DnsError(format!(
-                "DNS label too long ({} > 63) in {bare}",
+                "DNS label too long ({} > 63) in {ascii}",
                 label.len()
             )));
         }
@@ -682,11 +936,37 @@ pub fn normalize_name(name: &str) -> Result<String, WnclError> {
                 .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_');
         if !valid || label.starts_with('-') || label.ends_with('-') {
             return Err(WnclError::DnsError(format!(
-                "invalid DNS label {label:?} in {bare}"
+                "invalid DNS label {label:?} in {ascii}"
             )));
         }
     }
-    Ok(bare.to_ascii_lowercase())
+    Ok(ascii.to_ascii_lowercase())
+}
+
+/// UTS #46 conversion of a non-ASCII name to punycode ASCII.
+/// Names containing owner-name labels IDNA would reject
+/// (`_dmarc`, `*`) are converted label by label so a Unicode
+/// label can still sit under them; plain names convert as a
+/// whole so cross-label rules (bidi, joining) are checked.
+fn idna_to_ascii(name: &str) -> Result<String, WnclError> {
+    let bad = || WnclError::DnsError(format!("invalid IDNA name {name:?}"));
+    let separators = ['.', '\u{3002}', '\u{ff0e}', '\u{ff61}'];
+    if name
+        .split(separators)
+        .any(|label| label == "*" || label.contains('_'))
+    {
+        let mut labels = Vec::new();
+        for label in name.split(separators) {
+            if label.is_ascii() {
+                labels.push(label.to_string());
+            } else {
+                labels.push(idna::domain_to_ascii(label).map_err(|_| bad())?);
+            }
+        }
+        Ok(labels.join("."))
+    } else {
+        idna::domain_to_ascii(name).map_err(|_| bad())
+    }
 }
 
 /// Normalise a name coming back from a provider. Unlike
@@ -836,6 +1116,7 @@ pub fn parse_json_response(body: &[u8]) -> Result<DnsResponse, WnclError> {
         recursion_available: raw.recursion_available,
         authenticated_data: raw.authenticated_data,
         checking_disabled: raw.checking_disabled,
+        edns: None, // the JSON API has no OPT record
         question: raw.question.into_iter().next().map(|q| DnsQuestion {
             name: normalize_answer_name(&q.name),
             record_type: RecordType::from_code(q.record_type),
@@ -939,7 +1220,10 @@ fn parse_json_rdata(record_type: RecordType, data: &str) -> Result<RecordData, W
                 value,
             })
         }
-        RecordType::Unknown(_) => Ok(RecordData::Unknown(data.as_bytes().to_vec())),
+        // OPT has no JSON presentation; preserve raw if seen.
+        RecordType::Opt | RecordType::Unknown(_) => {
+            Ok(RecordData::Unknown(data.as_bytes().to_vec()))
+        }
     }
 }
 
@@ -994,20 +1278,52 @@ fn parse_json_txt(data: &str) -> Vec<String> {
 // RFC 8484 wire format (application/dns-message)
 // ---------------------------------------------------------------------------
 
-/// Encode a one-question DNS query message. The ID is 0 and RD is
-/// set, per RFC 8484 §4.1: a fixed ID lets HTTP caches serve the
-/// answer, and the HTTPS connection already authenticates the
-/// server, so the ID buys no spoof protection here. No EDNS OPT
-/// is sent; HTTPS has no 512-byte limit to negotiate around.
+/// Encode a one-question DNS query message with default
+/// options except EDNS disabled, preserving the exact bytes
+/// this function has always produced. Prefer
+/// [`encode_wire_query_with_options`] for new code.
 pub fn encode_wire_query(name: &str, record_type: RecordType) -> Result<Vec<u8>, WnclError> {
+    encode_wire_query_with_options(
+        name,
+        record_type,
+        DohQueryOptions {
+            edns_enabled: false,
+            ..DohQueryOptions::default()
+        },
+    )
+}
+
+/// Encode a one-question DNS query message. The ID is 0 and RD
+/// is set, per RFC 8484 §4.1: a fixed ID lets HTTP caches serve
+/// the answer, and the HTTPS connection already authenticates
+/// the server, so the ID buys no spoof protection here.
+///
+/// With EDNS enabled (the [`DohClient`] default) an OPT record
+/// (RFC 6891 §6.1) is appended: root name, TYPE 41, CLASS =
+/// advertised UDP payload size, TTL = extended-rcode/version/
+/// flags with the DO bit from `options.dnssec_ok`, empty RDATA.
+/// HTTPS has no 512-byte limit, but the OPT is how DO is
+/// signalled and how the resolver knows large DNSSEC answers
+/// are acceptable upstream. `options.checking_disabled` sets
+/// the CD header bit.
+pub fn encode_wire_query_with_options(
+    name: &str,
+    record_type: RecordType,
+    options: DohQueryOptions,
+) -> Result<Vec<u8>, WnclError> {
     let name = normalize_name(name)?;
-    let mut msg = Vec::with_capacity(12 + name.len() + 6);
+    let mut flags = 0x0100u16; // RD
+    if options.checking_disabled {
+        flags |= 0x0010; // CD
+    }
+    let arcount = u16::from(options.edns_enabled);
+    let mut msg = Vec::with_capacity(12 + name.len() + 6 + 11);
     msg.extend_from_slice(&0u16.to_be_bytes()); // ID
-    msg.extend_from_slice(&0x0100u16.to_be_bytes()); // RD
+    msg.extend_from_slice(&flags.to_be_bytes());
     msg.extend_from_slice(&1u16.to_be_bytes()); // QDCOUNT
     msg.extend_from_slice(&0u16.to_be_bytes()); // ANCOUNT
     msg.extend_from_slice(&0u16.to_be_bytes()); // NSCOUNT
-    msg.extend_from_slice(&0u16.to_be_bytes()); // ARCOUNT
+    msg.extend_from_slice(&arcount.to_be_bytes()); // ARCOUNT
     if name != "." {
         for label in name.split('.') {
             msg.push(label.len() as u8);
@@ -1017,6 +1333,15 @@ pub fn encode_wire_query(name: &str, record_type: RecordType) -> Result<Vec<u8>,
     msg.push(0);
     msg.extend_from_slice(&record_type.code().to_be_bytes());
     msg.extend_from_slice(&1u16.to_be_bytes()); // QCLASS IN
+    if options.edns_enabled {
+        msg.push(0); // OPT owner name is the root
+        msg.extend_from_slice(&RecordType::Opt.code().to_be_bytes());
+        msg.extend_from_slice(&options.edns_udp_payload_size.clamp(512, 4096).to_be_bytes());
+        // TTL: extended RCODE (0) | version (0) | flags (DO).
+        let opt_ttl = if options.dnssec_ok { 0x0000_8000u32 } else { 0 };
+        msg.extend_from_slice(&opt_ttl.to_be_bytes());
+        msg.extend_from_slice(&0u16.to_be_bytes()); // RDLEN
+    }
     Ok(msg)
 }
 
@@ -1083,15 +1408,40 @@ pub fn parse_wire_response(msg: &[u8]) -> Result<DnsResponse, WnclError> {
     };
     let answers = read_records(&mut pos, ancount)?;
     let authorities = read_records(&mut pos, nscount)?;
-    let additionals = read_records(&mut pos, arcount)?;
+    let mut additionals = read_records(&mut pos, arcount)?;
+
+    // Extract the EDNS0 OPT pseudo-record (RFC 6891 §6.1): its
+    // CLASS is the UDP payload size and its TTL packs extended
+    // RCODE / version / flags (DO). It is not a real record, so
+    // it leaves `additionals` and lands in `edns`; the extended
+    // RCODE folds into `status` (e.g. BADVERS = 16).
+    let mut edns = None;
+    let mut extended_rcode = 0u8;
+    if let Some(index) = additionals
+        .iter()
+        .position(|r| r.record_type == RecordType::Opt)
+    {
+        let opt = additionals.remove(index);
+        if additionals.iter().any(|r| r.record_type == RecordType::Opt) {
+            return Err(malformed("multiple OPT records"));
+        }
+        extended_rcode = (opt.ttl >> 24) as u8;
+        edns = Some(EdnsInfo {
+            udp_payload_size: opt.class,
+            version: (opt.ttl >> 16) as u8,
+            dnssec_ok: opt.ttl & 0x8000 != 0,
+            extended_rcode,
+        });
+    }
 
     Ok(DnsResponse {
-        status: flags & 0x000f,
+        status: (u16::from(extended_rcode) << 4) | (flags & 0x000f),
         truncated: flags & 0x0200 != 0,
         recursion_desired: flags & 0x0100 != 0,
         recursion_available: flags & 0x0080 != 0,
         authenticated_data: flags & 0x0020 != 0,
         checking_disabled: flags & 0x0010 != 0,
+        edns,
         question,
         answers,
         authorities,
@@ -1318,7 +1668,11 @@ fn parse_wire_rdata(
             let value = String::from_utf8_lossy(&msg[tag_end..end]).into_owned();
             Ok(RecordData::Caa { flags, tag, value })
         }
-        RecordType::Unknown(_) => Ok(RecordData::Unknown(msg[start..end].to_vec())),
+        // OPT rdata (options) is preserved raw; the pseudo-
+        // record fields are extracted in parse_wire_response.
+        RecordType::Opt | RecordType::Unknown(_) => {
+            Ok(RecordData::Unknown(msg[start..end].to_vec()))
+        }
     }
 }
 
@@ -1404,6 +1758,7 @@ mod tests {
             RecordType::Ptr,
             RecordType::Srv,
             RecordType::Caa,
+            RecordType::Opt,
         ] {
             assert_eq!(RecordType::from_code(rt.code()), rt);
             assert_eq!(RecordType::parse(&rt.name()).unwrap(), rt);
@@ -1411,6 +1766,7 @@ mod tests {
         }
         assert_eq!(RecordType::Aaaa.code(), 28);
         assert_eq!(RecordType::Caa.code(), 257);
+        assert_eq!(RecordType::Opt.code(), 41);
         assert_eq!(RecordType::from_code(65), RecordType::Unknown(65));
         assert_eq!(
             RecordType::parse("TYPE65").unwrap(),
@@ -1433,17 +1789,38 @@ mod tests {
         );
         assert_eq!(normalize_name("*.example.com").unwrap(), "*.example.com");
         assert_eq!(normalize_name(".").unwrap(), ".");
+        // IDNA: Unicode converts to punycode, and the punycode
+        // form is the same name (same cache key).
+        assert_eq!(normalize_name("münchen.de").unwrap(), "xn--mnchen-3ya.de");
+        assert_eq!(normalize_name("MÜNCHEN.DE.").unwrap(), "xn--mnchen-3ya.de");
+        assert_eq!(
+            normalize_name("xn--mnchen-3ya.de").unwrap(),
+            "xn--mnchen-3ya.de"
+        );
+        assert_eq!(
+            normalize_name("bücher.example").unwrap(),
+            "xn--bcher-kva.example"
+        );
+        // Ideographic full stop is an IDNA label separator.
+        assert_eq!(normalize_name("münchen。de").unwrap(), "xn--mnchen-3ya.de");
+        // Unicode label under an underscore owner label.
+        assert_eq!(
+            normalize_name("_dmarc.münchen.de").unwrap(),
+            "_dmarc.xn--mnchen-3ya.de"
+        );
         for bad in [
             "",
             "a..b",
             "-bad.example.com",
             "bad-.example.com",
             "exa mple.com",
-            "münchen.de",
             &format!("{}.example.com", "a".repeat(64)),
         ] {
             assert!(normalize_name(bad).is_err(), "accepted {bad:?}");
         }
+        // Invalid IDNA (disallowed code point / empty label).
+        assert!(normalize_name("mün chen.de").is_err());
+        assert!(normalize_name("münchen..de").is_err());
     }
 
     // -- wire encoding ---------------------------------------------
@@ -1465,6 +1842,104 @@ mod tests {
         let encoded = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(&msg);
         assert!(!encoded.contains(['=', '+', '/']), "{encoded}");
         assert!(encode_wire_query("bad name", RecordType::A).is_err());
+    }
+
+    #[test]
+    fn encode_wire_query_edns_opt_and_dnssec_bits() {
+        let options = DohQueryOptions {
+            dnssec_ok: true,
+            checking_disabled: true,
+            ..DohQueryOptions::default()
+        };
+        let msg = encode_wire_query_with_options("example.com", RecordType::A, options).unwrap();
+        // Header: RD+CD, QDCOUNT 1, ARCOUNT 1 (the OPT).
+        assert_eq!(&msg[2..4], &[0x01, 0x10]);
+        assert_eq!(&msg[10..12], &[0x00, 0x01]);
+        // OPT: root name, TYPE 41, CLASS 1232, TTL DO bit, RDLEN 0.
+        let opt = &msg[msg.len() - 11..];
+        assert_eq!(
+            opt,
+            &[
+                0x00, 0x00, 41, 0x04, 0xd0, 0x00, 0x00, 0x80, 0x00, 0x00, 0x00
+            ]
+        );
+        // DO/CD off by default; payload size clamps to 512..=4096.
+        let msg = encode_wire_query_with_options(
+            "example.com",
+            RecordType::A,
+            DohQueryOptions {
+                edns_udp_payload_size: 64,
+                ..DohQueryOptions::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(&msg[2..4], &[0x01, 0x00]);
+        assert_eq!(&msg[msg.len() - 8..msg.len() - 6], &[0x02, 0x00]); // 512
+        let msg =
+            encode_wire_query_with_options("münchen.de", RecordType::A, DohQueryOptions::default())
+                .unwrap();
+        assert!(
+            msg.windows(b"xn--mnchen-3ya".len())
+                .any(|w| w == b"xn--mnchen-3ya"),
+            "wire query must carry punycode"
+        );
+    }
+
+    #[test]
+    fn wire_response_edns_opt_and_ad_cd_bits() {
+        // AD+CD set in header flags; OPT additional with DO and
+        // extended RCODE 1 (=> status 16, BADVERS).
+        let opt_rr = {
+            let mut rr = vec![0x00]; // root
+            rr.extend_from_slice(&41u16.to_be_bytes());
+            rr.extend_from_slice(&1232u16.to_be_bytes()); // CLASS = UDP size
+            rr.extend_from_slice(&0x0100_8000u32.to_be_bytes()); // ext-rcode 1, DO
+            rr.extend_from_slice(&0u16.to_be_bytes());
+            rr
+        };
+        let mut msg = wire_response_sections(
+            "example.com",
+            1,
+            &[a_answer(300)],
+            &[],
+            std::slice::from_ref(&opt_rr),
+        );
+        msg[2] = 0x81;
+        msg[3] = 0xb0; // RA + AD + CD
+        let resp = parse_wire_response(&msg).unwrap();
+        assert!(resp.authenticated_data);
+        assert!(resp.checking_disabled);
+        assert_eq!(resp.status, 16);
+        assert_eq!(
+            resp.edns,
+            Some(EdnsInfo {
+                udp_payload_size: 1232,
+                version: 0,
+                dnssec_ok: true,
+                extended_rcode: 1,
+            })
+        );
+        assert!(
+            resp.additionals.is_empty(),
+            "OPT is extracted, not a record"
+        );
+        // Two OPT records are malformed.
+        let msg = wire_response_sections("example.com", 1, &[], &[], &[opt_rr.clone(), opt_rr]);
+        assert!(parse_wire_response(&msg).is_err());
+    }
+
+    #[test]
+    fn json_ad_cd_bits_pass_through() {
+        let body = br#"{"Status":0,"AD":true,"CD":true,
+            "Question":[{"name":"example.com","type":1}],
+            "Answer":[{"name":"example.com","type":1,"TTL":60,"data":"192.0.2.1"},
+                      {"name":"example.com","type":46,"TTL":60,"data":"A 13 2 60 1 2 3 example.com. AA=="}]}"#;
+        let resp = parse_json_response(body).unwrap();
+        assert!(resp.authenticated_data);
+        assert!(resp.checking_disabled);
+        assert_eq!(resp.edns, None);
+        // RRSIG (46) is preserved as unknown rdata, never dropped.
+        assert_eq!(resp.answers[1].record_type, RecordType::Unknown(46));
     }
 
     // -- wire parsing ----------------------------------------------
@@ -1810,6 +2285,7 @@ mod tests {
             recursion_available: true,
             authenticated_data: false,
             checking_disabled: false,
+            edns: None,
             question: None,
             answers: vec![DnsRecord {
                 name: "example.com".into(),
@@ -1823,35 +2299,194 @@ mod tests {
         }
     }
 
+    fn put(cache: &mut DnsCache, name: &str, resp: DnsResponse, now: Instant) {
+        cache.put(
+            name,
+            RecordType::A,
+            CachePolicy {
+                options: DohQueryOptions::default(),
+                negative_caching: true,
+                default_negative_ttl: DEFAULT_NEGATIVE_CACHE_TTL,
+            },
+            resp,
+            now,
+        );
+    }
+
+    fn get(cache: &mut DnsCache, name: &str, now: Instant) -> Option<DnsResponse> {
+        cache.get(name, RecordType::A, DohQueryOptions::default(), now)
+    }
+
+    fn negative_response(status: u16, soa: Option<(u32, u32)>) -> DnsResponse {
+        let mut resp = cached_response(300);
+        resp.status = status;
+        resp.answers.clear();
+        if let Some((ttl, minimum)) = soa {
+            resp.authorities.push(DnsRecord {
+                name: "example.com".into(),
+                record_type: RecordType::Soa,
+                class: 1,
+                ttl,
+                data: RecordData::Soa {
+                    mname: "ns1.example.com".into(),
+                    rname: "hostmaster.example.com".into(),
+                    serial: 1,
+                    refresh: 7200,
+                    retry: 3600,
+                    expire: 1209600,
+                    minimum,
+                },
+            });
+        }
+        resp
+    }
+
     #[test]
     fn cache_hit_expiry_and_ttl_countdown() {
         let mut cache = DnsCache::new(16);
         let t0 = Instant::now();
-        cache.put("example.com", RecordType::A, cached_response(300), t0);
-        let hit = cache
-            .get("example.com", RecordType::A, t0 + Duration::from_secs(10))
-            .unwrap();
+        put(&mut cache, "example.com", cached_response(300), t0);
+        let hit = get(&mut cache, "example.com", t0 + Duration::from_secs(10)).unwrap();
         assert_eq!(hit.answers[0].ttl, 290);
-        // Key includes the record type.
-        assert!(cache.get("example.com", RecordType::Aaaa, t0).is_none());
-        // Expired entries miss and are dropped.
+        // Key includes the record type and the DO/CD options.
         assert!(
             cache
-                .get("example.com", RecordType::A, t0 + Duration::from_secs(301))
+                .get(
+                    "example.com",
+                    RecordType::Aaaa,
+                    DohQueryOptions::default(),
+                    t0
+                )
                 .is_none()
         );
+        assert!(
+            cache
+                .get(
+                    "example.com",
+                    RecordType::A,
+                    DohQueryOptions {
+                        dnssec_ok: true,
+                        ..DohQueryOptions::default()
+                    },
+                    t0,
+                )
+                .is_none(),
+            "answer without DNSSEC records must not serve DO=1"
+        );
+        // Expired entries miss and are dropped.
+        assert!(get(&mut cache, "example.com", t0 + Duration::from_secs(301)).is_none());
         assert!(cache.entries.is_empty());
     }
 
     #[test]
-    fn cache_skips_zero_ttl_and_empty_answers() {
+    fn cache_skips_zero_ttl() {
         let mut cache = DnsCache::new(16);
         let t0 = Instant::now();
-        cache.put("example.com", RecordType::A, cached_response(0), t0);
-        let mut nxdomain = cached_response(300);
-        nxdomain.status = 3;
-        nxdomain.answers.clear();
-        cache.put("nope.example.com", RecordType::A, nxdomain, t0);
+        put(&mut cache, "example.com", cached_response(0), t0);
+        assert!(cache.entries.is_empty());
+    }
+
+    #[test]
+    fn negative_cache_soa_ttl_and_default() {
+        let t0 = Instant::now();
+        // NXDOMAIN with SOA: lifetime = min(SOA TTL 600, minimum 120).
+        let mut cache = DnsCache::new(16);
+        put(
+            &mut cache,
+            "nope.example.com",
+            negative_response(3, Some((600, 120))),
+            t0,
+        );
+        let hit = get(&mut cache, "nope.example.com", t0 + Duration::from_secs(60)).unwrap();
+        assert!(hit.is_nxdomain());
+        assert_eq!(hit.authorities[0].ttl, 540, "SOA TTL counts down too");
+        assert!(
+            get(
+                &mut cache,
+                "nope.example.com",
+                t0 + Duration::from_secs(121)
+            )
+            .is_none()
+        );
+
+        // NODATA (NOERROR, no answers) caches the same way.
+        let mut cache = DnsCache::new(16);
+        put(
+            &mut cache,
+            "example.com",
+            negative_response(0, Some((300, 300))),
+            t0,
+        );
+        let hit = get(&mut cache, "example.com", t0 + Duration::from_secs(10)).unwrap();
+        assert!(hit.is_nodata());
+
+        // No SOA: short default (60s) applies.
+        let mut cache = DnsCache::new(16);
+        put(
+            &mut cache,
+            "nope.example.com",
+            negative_response(3, None),
+            t0,
+        );
+        assert!(get(&mut cache, "nope.example.com", t0 + Duration::from_secs(59)).is_some());
+        assert!(get(&mut cache, "nope.example.com", t0 + Duration::from_secs(61)).is_none());
+
+        // SOA minimum 0 => do not cache; huge SOA caps at 1h.
+        let mut cache = DnsCache::new(16);
+        put(
+            &mut cache,
+            "nope.example.com",
+            negative_response(3, Some((600, 0))),
+            t0,
+        );
+        assert!(cache.entries.is_empty());
+        put(
+            &mut cache,
+            "nope.example.com",
+            negative_response(3, Some((86400, 86400))),
+            t0,
+        );
+        assert!(
+            get(
+                &mut cache,
+                "nope.example.com",
+                t0 + Duration::from_secs(3599)
+            )
+            .is_some()
+        );
+        assert!(
+            get(
+                &mut cache,
+                "nope.example.com",
+                t0 + Duration::from_secs(3601)
+            )
+            .is_none()
+        );
+
+        // Negative caching disabled, and zero default without SOA.
+        let mut cache = DnsCache::new(16);
+        cache.put(
+            "nope.example.com",
+            RecordType::A,
+            CachePolicy {
+                options: DohQueryOptions::default(),
+                negative_caching: false,
+                default_negative_ttl: DEFAULT_NEGATIVE_CACHE_TTL,
+            },
+            negative_response(3, Some((600, 120))),
+            t0,
+        );
+        cache.put(
+            "gone.example.com",
+            RecordType::A,
+            CachePolicy {
+                options: DohQueryOptions::default(),
+                negative_caching: true,
+                default_negative_ttl: Duration::ZERO,
+            },
+            negative_response(3, None),
+            t0,
+        );
         assert!(cache.entries.is_empty());
     }
 
@@ -1859,22 +2494,22 @@ mod tests {
     fn cache_capacity_evicts_oldest_live_entry() {
         let mut cache = DnsCache::new(2);
         let t0 = Instant::now();
-        cache.put("a.example.com", RecordType::A, cached_response(300), t0);
-        cache.put(
+        put(&mut cache, "a.example.com", cached_response(300), t0);
+        put(
+            &mut cache,
             "b.example.com",
-            RecordType::A,
             cached_response(300),
             t0 + Duration::from_secs(1),
         );
-        cache.put(
+        put(
+            &mut cache,
             "c.example.com",
-            RecordType::A,
             cached_response(300),
             t0 + Duration::from_secs(2),
         );
         assert_eq!(cache.entries.len(), 2);
-        assert!(cache.get("a.example.com", RecordType::A, t0).is_none());
-        assert!(cache.get("c.example.com", RecordType::A, t0).is_some());
+        assert!(get(&mut cache, "a.example.com", t0).is_none());
+        assert!(get(&mut cache, "c.example.com", t0).is_some());
     }
 
     // -- endpoint / client construction -----------------------------
@@ -1960,6 +2595,51 @@ mod tests {
             resp.addresses()
         );
         assert_eq!(resp.status, 0);
+        assert!(!resp.addresses().is_empty());
+    }
+
+    #[tokio::test]
+    #[ignore = "live network query to cloudflare-dns.com"]
+    async fn live_json_dnssec_ad_cloudflare() {
+        // cloudflare.com is DNSSEC-signed; with do=1 the JSON API
+        // returns RRSIGs and asserts AD. Serial, single query.
+        let client = WnclClient::new(WnclConfig::default()).unwrap();
+        let doh = DohClient::new(client).unwrap().with_dnssec_ok(true);
+        let resp = doh.query("cloudflare.com", RecordType::A).await.unwrap();
+        println!(
+            "cloudflare json do=1 cloudflare.com A: status={} AD={} CD={} answers={:?}",
+            resp.status,
+            resp.authenticated_data,
+            resp.checking_disabled,
+            resp.addresses()
+        );
+        assert_eq!(resp.status, 0);
+        assert!(resp.authenticated_data, "expected AD for signed zone");
+        assert!(!resp.addresses().is_empty());
+    }
+
+    #[tokio::test]
+    #[ignore = "live network query to 1.1.1.1"]
+    async fn live_idna_munchen_1111() {
+        // Unicode name in, punycode on the wire; endpoint is the
+        // approved 1.1.1.1.
+        let client = WnclClient::new(WnclConfig::default()).unwrap();
+        let doh = DohClient::with_endpoint(client, "https://1.1.1.1/dns-query".into())
+            .unwrap()
+            .with_transport(DohTransport::WireGet);
+        let resp = doh.query("münchen.de", RecordType::A).await.unwrap();
+        println!(
+            "1.1.1.1 wire-get münchen.de A: status={} question={:?} edns={:?} answers={:?}",
+            resp.status,
+            resp.question,
+            resp.edns,
+            resp.addresses()
+        );
+        assert_eq!(resp.status, 0);
+        assert_eq!(
+            resp.question.as_ref().map(|q| q.name.as_str()),
+            Some("xn--mnchen-3ya.de")
+        );
         assert!(!resp.addresses().is_empty());
     }
 

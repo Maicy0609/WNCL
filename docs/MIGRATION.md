@@ -22,3 +22,22 @@ wncl-adapters = "0.1"
 注意：诊断的 DoH 检查改为传输层 JSON 探针（适配器依赖
 传输层，不能反向调用）；完整 DoH 能力仍在
 `wncl_adapters::doh`，CLI `wncl doh` 不受影响。
+
+## DoH EDNS/DNSSEC/负缓存/IDNA（未发布版本）
+
+查询 API（`DohClient::query` 等）签名不变，新增 builder：
+`with_dnssec_ok` / `with_checking_disabled` /
+`with_edns_udp_payload_size` / `with_options(DohQueryOptions)` /
+`with_negative_caching` / `with_default_negative_ttl`。
+
+需下游注意的变更：
+
+- `DnsResponse` 新增 `edns: Option<EdnsInfo>` 字段，
+  `RecordType` 新增 `Opt` 变体——结构体字面量构造与穷尽
+  `match` 需补齐（其余用法不受影响）。
+- wire 查询默认带 EDNS0 OPT、JSON 查询默认带 `cd=0&do=0`；
+  `encode_wire_query` 仍产生无 EDNS 的旧字节。
+- NXDOMAIN/NODATA 默认负缓存（RFC 2308），可用
+  `with_negative_caching(false)` 恢复旧行为。
+- Unicode 域名（如 `münchen.de`）自动转 punycode 查询，
+  此前直接报错。

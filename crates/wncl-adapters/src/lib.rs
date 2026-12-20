@@ -22,7 +22,8 @@ pub(crate) use wncl_transport::{client, error, proxy, retry};
 
 pub use database::{DatabaseAdapter, QueryResult, TableQuery};
 pub use doh::{
-    DnsQuestion, DnsRecord, DnsResponse, DohClient, DohTransport, RecordData, RecordType,
+    DnsQuestion, DnsRecord, DnsResponse, DohClient, DohQueryOptions, DohTransport, EdnsInfo,
+    RecordData, RecordType,
 };
 pub use files::{
     DownloadOptions, DownloadReport, MultipartField, MultipartFile, UploadOptions,

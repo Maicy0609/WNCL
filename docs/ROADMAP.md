@@ -22,6 +22,7 @@
 | M9 | `chore/ci-quality` | GitHub CI（fmt/clippy/test/e2e/audit）、cargo audit、配置与脱敏 fuzz、MSRV 验证、API 文档与示例 | 本地门禁全绿、audit 本地核查；CI 全绿待推送后验证 | ✅ |
 | M10 | `release/v0.1.0` | 本地 release 分支、CHANGELOG 归档、本地 tag、Linux 二进制+源码包（GitHub 建仓/推送/Release 待维护者审核，Windows 交叉编译待工具链） | 本地 v0.1.0 就绪 | ✅ |
 | M11 | `refactor/crate-split` | API 稳定后拆 `wncl-transport`/`wncl-adapters`、semver 承诺、迁移指南 | 下游项目可直接依赖 | ✅ |
+| 收尾 B | `feat/doh-edns-idna` | DoH EDNS0 OPT（UDP size/DO 可配）+ JSON cd/do、DNSSEC AD/CD 与扩展 RCODE 解析、RFC 2308 负缓存、UTS #46 IDNA 转 punycode | 单元+mock 覆盖四项；真查询 cloudflare-dns.com/1.1.1.1 验证 AD 与 IDNA | 🔄 |
 
 口径：
 

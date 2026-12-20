@@ -12,11 +12,11 @@ pub use wncl_adapters::{database, doh, files, git, github, mail, time};
 pub use wncl_transport::{client, config, diagnostics, error, proxy, retry, websocket};
 
 pub use wncl_adapters::{
-    ClockOffset, DatabaseAdapter, DnsQuestion, DnsRecord, DnsResponse, DohClient, DohTransport,
-    DownloadOptions, DownloadReport, GitAdapter, GitHubClient, MailAdapter, MailMessage,
-    MailReceipt, MultipartField, MultipartFile, QueryResult, RecordData, RecordType, TableQuery,
-    TimeAdapter, TimeSample, UploadOptions, build_multipart_body, download_file, sha256_hex,
-    upload_file_multipart, upload_multipart,
+    ClockOffset, DatabaseAdapter, DnsQuestion, DnsRecord, DnsResponse, DohClient, DohQueryOptions,
+    DohTransport, DownloadOptions, DownloadReport, EdnsInfo, GitAdapter, GitHubClient, MailAdapter,
+    MailMessage, MailReceipt, MultipartField, MultipartFile, QueryResult, RecordData, RecordType,
+    TableQuery, TimeAdapter, TimeSample, UploadOptions, build_multipart_body, download_file,
+    sha256_hex, upload_file_multipart, upload_multipart,
 };
 pub use wncl_transport::{
     CancelToken, Method, ReconnectPolicy, WnclClient, WnclConfig, WnclError, WnclRequest,

@@ -12,7 +12,10 @@ use base64::Engine as _;
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::TcpListener;
 use wncl_core::config::WnclConfig;
-use wncl_core::doh::{DohClient, DohTransport, RecordData, RecordType, encode_wire_query};
+use wncl_core::doh::{
+    DohClient, DohQueryOptions, DohTransport, RecordData, RecordType,
+    encode_wire_query_with_options,
+};
 use wncl_core::{WnclClient, WnclError};
 
 #[derive(Clone, Debug)]
@@ -189,7 +192,7 @@ async fn json_query_then_cache_hit() {
     let recorded = mock.recorded();
     assert_eq!(recorded[0].method, "GET");
     assert_eq!(
-        recorded[0].path, "/dns-query?name=example.com&type=A",
+        recorded[0].path, "/dns-query?name=example.com&type=A&cd=0&do=0",
         "JSON API query parameters"
     );
     assert_eq!(
@@ -226,7 +229,8 @@ async fn wire_get_encodes_dns_parameter() {
         .unwrap();
     assert_eq!(
         decoded,
-        encode_wire_query("example.com", RecordType::A).unwrap()
+        encode_wire_query_with_options("example.com", RecordType::A, DohQueryOptions::default(),)
+            .unwrap()
     );
     assert_eq!(
         recorded[0].headers.get("accept").map(String::as_str),
@@ -261,7 +265,8 @@ async fn wire_post_retries_then_succeeds() {
     );
     assert_eq!(
         recorded[0].body,
-        encode_wire_query("example.com", RecordType::A).unwrap()
+        encode_wire_query_with_options("example.com", RecordType::A, DohQueryOptions::default(),)
+            .unwrap()
     );
 }
 
@@ -287,20 +292,119 @@ async fn servfail_maps_to_dns_error() {
 }
 
 #[tokio::test]
-async fn nxdomain_is_an_answer_and_is_not_cached() {
+async fn nxdomain_is_an_answer_and_is_negative_cached() {
+    // RFC 2308: NXDOMAIN with an SOA in authority caches for
+    // min(SOA TTL, SOA minimum); the provider is asked once.
     let mock = spawn_mock(|_, _| {
-        MockResponse::json(r#"{"Status":3,"Question":[{"name":"nope.example.com","type":1}]}"#)
+        MockResponse::json(
+            r#"{"Status":3,"Question":[{"name":"nope.example.com","type":1}],
+               "Authority":[{"name":"example.com","type":6,"TTL":600,
+               "data":"ns1.example.com. hostmaster.example.com. 1 7200 3600 1209600 120"}]}"#,
+        )
     })
     .await;
     let doh = doh_client(&mock, DohTransport::Json, 0);
     let resp = doh.query("nope.example.com", RecordType::A).await.unwrap();
     assert!(resp.is_nxdomain());
     assert!(resp.answers.is_empty());
-    // Negative answers are not cached, so the provider is asked
-    // again rather than serving a stale NXDOMAIN.
-    doh.query("nope.example.com", RecordType::A).await.unwrap();
+    let cached = doh.query("nope.example.com", RecordType::A).await.unwrap();
+    assert!(cached.is_nxdomain());
+    assert_eq!(mock.hit_count(), 1, "second query must hit negative cache");
+    assert_eq!(doh.cache_len(), 1);
+    // query_uncached still bypasses.
+    doh.query_uncached("nope.example.com", RecordType::A)
+        .await
+        .unwrap();
     assert_eq!(mock.hit_count(), 2);
+}
+
+#[tokio::test]
+async fn nodata_is_negative_cached_and_can_be_disabled() {
+    let mock = spawn_mock(|_, _| {
+        MockResponse::json(
+            r#"{"Status":0,"Question":[{"name":"example.com","type":1}],
+               "Authority":[{"name":"example.com","type":6,"TTL":300,
+               "data":"ns1.example.com. hostmaster.example.com. 1 7200 3600 1209600 300"}]}"#,
+        )
+    })
+    .await;
+    let doh = doh_client(&mock, DohTransport::Json, 0);
+    let resp = doh.query("example.com", RecordType::A).await.unwrap();
+    assert!(resp.is_nodata());
+    doh.query("example.com", RecordType::A).await.unwrap();
+    assert_eq!(mock.hit_count(), 1);
+
+    let doh = doh_client(&mock, DohTransport::Json, 0).with_negative_caching(false);
+    doh.query("example.com", RecordType::A).await.unwrap();
+    doh.query("example.com", RecordType::A).await.unwrap();
+    assert_eq!(
+        mock.hit_count(),
+        3,
+        "negative caching off: asked every time"
+    );
     assert_eq!(doh.cache_len(), 0);
+}
+
+#[tokio::test]
+async fn json_cd_do_params_and_ad_cd_bits() {
+    let mock = spawn_mock(|_, _| {
+        MockResponse::json(
+            r#"{"Status":0,"AD":true,"CD":true,
+               "Question":[{"name":"example.com","type":1}],
+               "Answer":[{"name":"example.com","type":1,"TTL":60,"data":"192.0.2.1"}]}"#,
+        )
+    })
+    .await;
+    let doh = doh_client(&mock, DohTransport::Json, 0)
+        .with_dnssec_ok(true)
+        .with_checking_disabled(true);
+    let resp = doh.query("example.com", RecordType::A).await.unwrap();
+    assert!(resp.authenticated_data);
+    assert!(resp.checking_disabled);
+    assert_eq!(
+        mock.recorded()[0].path,
+        "/dns-query?name=example.com&type=A&cd=1&do=1"
+    );
+}
+
+#[tokio::test]
+async fn idna_unicode_name_queries_punycode() {
+    let mock = spawn_mock(|_, _| {
+        MockResponse::json(
+            r#"{"Status":0,"Question":[{"name":"xn--mnchen-3ya.de","type":1}],
+               "Answer":[{"name":"xn--mnchen-3ya.de","type":1,"TTL":300,"data":"192.0.2.1"}]}"#,
+        )
+    })
+    .await;
+    let doh = doh_client(&mock, DohTransport::Json, 0);
+    let resp = doh.query("münchen.de", RecordType::A).await.unwrap();
+    assert_eq!(resp.addresses().len(), 1);
+    assert_eq!(
+        mock.recorded()[0].path,
+        "/dns-query?name=xn--mnchen-3ya.de&type=A&cd=0&do=0"
+    );
+    // Punycode spelling hits the same cache entry.
+    doh.query("xn--mnchen-3ya.de", RecordType::A).await.unwrap();
+    assert_eq!(mock.hit_count(), 1);
+}
+
+#[tokio::test]
+async fn wire_query_carries_edns_opt_with_do_bit() {
+    let mock = spawn_mock(|_, _| MockResponse::wire(wire_a_response())).await;
+    let doh = doh_client(&mock, DohTransport::WirePost, 0)
+        .with_dnssec_ok(true)
+        .with_edns_udp_payload_size(4096);
+    doh.query("example.com", RecordType::A).await.unwrap();
+    let body = &mock.recorded()[0].body;
+    // ARCOUNT=1 and the trailing OPT: root, 41, CLASS 4096,
+    // TTL with DO bit, RDLEN 0.
+    assert_eq!(&body[10..12], &[0x00, 0x01]);
+    assert_eq!(
+        &body[body.len() - 11..],
+        &[
+            0x00, 0x00, 41, 0x10, 0x00, 0x00, 0x00, 0x80, 0x00, 0x00, 0x00
+        ]
+    );
 }
 
 #[tokio::test]
