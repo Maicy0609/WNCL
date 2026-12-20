@@ -5,6 +5,20 @@ version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+documentation = "https://docs.rs/wncl-core"
+readme = "README.md"
+# LICENSE is copied into each crate (cargo warns when both
+# `license` and `license-file` are set); keep the copies in
+# sync with the workspace-root LICENSE (docs/PUBLISHING.md).
+keywords = ["http", "websocket", "doh", "proxy", "web-api"]
+categories = ["network-programming", "web-programming::http-client", "api-bindings", "asynchronous"]
+# Whitelist: only these paths ship. target/, dist/, reports and
+# any other stray files can never enter the package. Adding a
+# build.rs or asset file means extending this list (see
+# docs/PUBLISHING.md).
+include = ["src/**", "examples/**", "tests/**", "README.md", "LICENSE"]
 
 [lints]
 workspace = true

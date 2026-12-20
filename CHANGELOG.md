@@ -58,6 +58,11 @@ Added / Changed / Fixed / Security 分节（无内容的小节省略）。
   （RFC 3339）实测 JSON 解析链路——那是历史时间戳、不是当前
   时钟，只验证解析不验证校时；真 JSON 校时源仍待维护者批准
   新域名或给服务商（worldtimeapi.org 已失败且不再测）
+- crates.io 发布准备（未真发布）：四 crate 补齐打包元数据
+  （repository/homepage/documentation/keywords/categories）、
+  各 crate 独立 README、LICENSE 随包包含、`include` 白名单
+  限定打包内容；新增 docs/PUBLISHING.md（发布顺序
+  transport→adapters→core→cli、命令与待拍板事项）
 
 ### Changed
 
