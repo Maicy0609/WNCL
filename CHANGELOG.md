@@ -157,3 +157,4 @@ Added / Changed / Fixed / Security 分节（无内容的小节省略）。
 
 - CLI 管道输出 broken pipe panic（恢复 SIGPIPE 默认行为）
 - Windows CRLF 检出下 git round-trip 测试行尾归一化（CI windows job 抓到）
+- release workflow macOS runner 标签 macos-14 已退役，改 macos-latest（arm64）
