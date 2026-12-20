@@ -12,7 +12,7 @@ use tokio::net::TcpListener;
 use wncl_core::config::WnclConfig;
 use wncl_core::{
     DownloadOptions, MultipartField, MultipartFile, UploadOptions, WnclClient, WnclError,
-    download_file, sha256_hex, upload_multipart,
+    download_file, sha256_hex, upload_file_multipart, upload_multipart,
 };
 
 type Handler = Arc<dyn Fn(&str, &[u8]) -> Vec<u8> + Send + Sync>;
@@ -407,4 +407,151 @@ async fn upload_multipart_wire_format() {
         })
         .unwrap();
     assert_eq!(announced, body.len());
+}
+
+fn boundary_of(head: &str) -> String {
+    head.lines()
+        .find_map(|l| {
+            let (k, v) = l.split_once(':')?;
+            k.eq_ignore_ascii_case("content-type")
+                .then(|| v.trim().strip_prefix("multipart/form-data; boundary="))?
+                .map(str::to_string)
+        })
+        .expect("multipart content-type with boundary")
+}
+
+/// Extract one file part's payload bytes from a captured body.
+fn file_payload<'a>(body: &'a [u8], boundary: &str, file_name: &str) -> &'a [u8] {
+    let marker = format!("filename=\"{file_name}\"");
+    let pos = body
+        .windows(marker.len())
+        .position(|w| w == marker.as_bytes())
+        .expect("file part present");
+    let rest = &body[pos..];
+    let start = rest
+        .windows(4)
+        .position(|w| w == b"\r\n\r\n")
+        .expect("part header terminator")
+        + 4;
+    let tail = format!("\r\n--{boundary}");
+    let end = rest[start..]
+        .windows(tail.len())
+        .position(|w| w == tail.as_bytes())
+        .expect("part closing boundary");
+    &rest[start..start + end]
+}
+
+#[tokio::test]
+async fn upload_file_multipart_streams_from_disk() {
+    let (base, seen) = spawn_server(Arc::new(|_head, _body| {
+        response("201 Created", "", b"stored")
+    }))
+    .await;
+    // 100_000 bytes at 4096/chunk: many body chunks, none of them
+    // the whole file. Chunk boundedness itself is asserted on the
+    // producer in the wncl-adapters unit tests; here the wire
+    // result must be byte-exact with an announced Content-Length
+    // (no chunked framing) despite the streaming body.
+    let data: Vec<u8> = (0..100_000u32).map(|i| (i % 251) as u8).collect();
+    let dir = TempDir::new("upload-stream");
+    let path = dir.path("big.bin");
+    std::fs::write(&path, &data).unwrap();
+    let fields = [MultipartField::text("note", "streamed")];
+    let resp = upload_file_multipart(
+        &direct_client(),
+        &format!("{base}/upload"),
+        "file",
+        &path,
+        &fields,
+        &UploadOptions::new()
+            .chunk_bytes(4096)
+            .expected_sha256(sha256_hex(&data)),
+    )
+    .await
+    .unwrap();
+    assert_eq!(resp.status, 201);
+
+    let seen = seen.lock().unwrap();
+    assert_eq!(seen.len(), 1);
+    let (head, body) = &seen[0];
+    let boundary = boundary_of(head);
+    assert_eq!(file_payload(body, &boundary, "big.bin"), data.as_slice());
+    assert_eq!(
+        sha256_hex(file_payload(body, &boundary, "big.bin")),
+        sha256_hex(&data)
+    );
+    let announced: usize = head
+        .lines()
+        .find_map(|l| {
+            let (k, v) = l.split_once(':')?;
+            k.eq_ignore_ascii_case("content-length")
+                .then(|| v.trim().parse().ok())?
+        })
+        .expect("content-length announced for streaming body");
+    assert_eq!(announced, body.len());
+    assert!(
+        !head.to_ascii_lowercase().contains("transfer-encoding"),
+        "known length must not fall back to chunked: {head}"
+    );
+}
+
+#[tokio::test]
+async fn upload_checksum_mismatch_sends_nothing() {
+    let (base, seen) = spawn_server(Arc::new(|_head, _body| {
+        response("201 Created", "", b"stored")
+    }))
+    .await;
+    let dir = TempDir::new("upload-checksum");
+    let path = dir.path("data.bin");
+    std::fs::write(&path, payload()).unwrap();
+    let wrong = sha256_hex(b"not the file");
+    let err = upload_file_multipart(
+        &direct_client(),
+        &format!("{base}/upload"),
+        "file",
+        &path,
+        &[],
+        &UploadOptions::new().expected_sha256(wrong.clone()),
+    )
+    .await
+    .unwrap_err();
+    assert!(
+        matches!(
+            &err,
+            WnclError::ChecksumMismatch { expected, actual }
+                if *expected == wrong && *actual == sha256_hex(&payload())
+        ),
+        "got {err:?}"
+    );
+    // The digest is verified from the pre-scan, before any request.
+    tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    assert!(seen.lock().unwrap().is_empty(), "no request must be sent");
+}
+
+#[tokio::test]
+async fn upload_multipart_memory_payload_streams_in_chunks() {
+    let (base, seen) = spawn_server(Arc::new(|_head, _body| response("200 OK", "", b"ok"))).await;
+    let data: Vec<u8> = (0..50_000u32).map(|i| (i % 241) as u8).collect();
+    let files = [MultipartFile::new(
+        "file",
+        "mem.bin",
+        "application/octet-stream",
+        data.clone(),
+    )];
+    let resp = upload_multipart(
+        &direct_client(),
+        &format!("{base}/upload"),
+        &[],
+        &files,
+        &UploadOptions::new()
+            .chunk_bytes(1024)
+            .expected_sha256(sha256_hex(&data)),
+    )
+    .await
+    .unwrap();
+    assert_eq!(resp.status, 200);
+    let seen = seen.lock().unwrap();
+    let (head, body) = &seen[0];
+    let boundary = boundary_of(head);
+    assert_eq!(file_payload(body, &boundary, "mem.bin"), data.as_slice());
 }

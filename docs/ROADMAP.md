@@ -22,6 +22,7 @@
 | M9 | `chore/ci-quality` | GitHub CI（fmt/clippy/test/e2e/audit）、cargo audit、配置与脱敏 fuzz、MSRV 验证、API 文档与示例 | 本地门禁全绿、audit 本地核查；CI 全绿待推送后验证 | ✅ |
 | M10 | `release/v0.1.0` | 本地 release 分支、CHANGELOG 归档、本地 tag、Linux 二进制+源码包（GitHub 建仓/推送/Release 待维护者审核，Windows 交叉编译待工具链） | 本地 v0.1.0 就绪 | ✅ |
 | M11 | `refactor/crate-split` | API 稳定后拆 `wncl-transport`/`wncl-adapters`、semver 承诺、迁移指南 | 下游项目可直接依赖 | ✅ |
+| M5+ | `feat/file-streaming-real` | multipart 流式上传（分块生产者、预扫描校验和、大小上限）+ 真实 Range 续传与 multipart 上传实测 | github.com Range 206 续传拼接校验和一致、httpbin.org 回显校验和一致（live 测试 ignore、串行限速） | 🔄 本分支待审批合并 |
 
 口径：
 
