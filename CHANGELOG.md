@@ -5,6 +5,14 @@ Added / Changed / Fixed / Security 分节（无内容的小节省略）。
 
 ## [Unreleased]
 
+### Added
+
+- crates.io 发布准备（未真发布）：四 crate 补齐打包元数据
+  （repository/homepage/documentation/keywords/categories）、
+  各 crate 独立 README、LICENSE 随包包含、`include` 白名单
+  限定打包内容；新增 docs/PUBLISHING.md（发布顺序
+  transport→adapters→core→cli、命令与待拍板事项）
+
 ### Changed
 
 - M11 crate 拆分：wncl-transport（客户端/代理/CONNECT/WSS/

@@ -12,6 +12,10 @@ version = "0.1.0"
 edition = "2024"
 rust-version = "1.88"
 license = "MIT"
+repository = "https://github.com/Maicy0609/WNCL"
+# Distinct from repository (cargo::redundant_homepage lint
+# warns when the two are identical).
+homepage = "https://github.com/Maicy0609/WNCL#readme"
 
 [workspace.lints.clippy]
 all = "warn"
