@@ -1554,8 +1554,12 @@ mod tests {
         adapter
             .clone_repo(bare.to_str().unwrap(), &dst, &CloneOptions::default())
             .unwrap();
+        // Windows git may check out CRLF (core.autocrlf); the
+        // round-trip assertion is about content, not line endings.
         assert_eq!(
-            std::fs::read_to_string(dst.join("f.txt")).unwrap(),
+            std::fs::read_to_string(dst.join("f.txt"))
+                .unwrap()
+                .replace("\r\n", "\n"),
             "hello\n"
         );
         let status = adapter.status(&dst).unwrap();
@@ -1582,7 +1586,9 @@ mod tests {
             .pull(&dst, Some("origin"), Some("main"), &PullOptions::default())
             .unwrap();
         assert_eq!(
-            std::fs::read_to_string(dst.join("f.txt")).unwrap(),
+            std::fs::read_to_string(dst.join("f.txt"))
+                .unwrap()
+                .replace("\r\n", "\n"),
             "hello again\n"
         );
 
