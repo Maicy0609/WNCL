@@ -13,6 +13,12 @@ Added / Changed / Fixed / Security 分节（无内容的小节省略）。
   release workflow（Linux/Windows/macOS arm64 矩阵构建
   release 二进制 + 源码包、SHA-256 校验、草稿 GitHub
   Release，`contents: write` 仅 release job）
+- docs/ADAPTERS.md 邮件/数据库接入文档：服务商 HTTPS API
+  形状（Resend 风格发信 / PostgREST 风格 REST）、环境变量
+  清单（token 只走环境不落盘）、脱敏示例配置、请求/响应
+  形状、mock 测试证据（测试名与计数）、真实接入步骤与
+  待维护者提供项；README 与 config.example.toml 同步链接
+  与注释。纯文档，未真测真实服务商，能力边界不变
 
 ### Changed
 
