@@ -10,17 +10,27 @@
 //! `dest`, and the retained `.part` file is what the next call resumes
 //! from with a `Range` request.
 //!
-//! Uploads are whole-block: the unified request body is a `Vec<u8>`,
-//! so the multipart payload is assembled in memory (bounded by
-//! [`UploadOptions::max_bytes`]) rather than streamed. Streaming
-//! upload would need a streaming request-body API in the transport
-//! layer first; the size cap keeps the current trade-off explicit.
-//! The multipart body is constructed by hand to avoid a heavy
-//! dependency, and no transport-library type appears in this API.
+//! Uploads stream too: a producer task reads the file in
+//! [`UploadOptions::chunk_bytes`] pieces and feeds them through a
+//! bounded channel into
+//! [`WnclClient::request_with_body_stream`], so memory stays
+//! proportional to the chunk size, not the file size. Before
+//! sending, a disk file is pre-scanned chunk by chunk for its
+//! SHA-256 (checked against [`UploadOptions::expected_sha256`]
+//! before any byte leaves) and for boundary collisions; while
+//! streaming it is hashed again, so a file that changes mid-upload
+//! aborts the request instead of silently sending different bytes
+//! than were verified. [`UploadOptions::max_bytes`] still caps the
+//! total payload. The multipart framing is constructed by hand to
+//! avoid a heavy dependency, and no transport-library type appears
+//! in this API. [`build_multipart_body`] remains for callers that
+//! explicitly want the assembled bytes; it is whole-block by
+//! design.
 
 use std::fmt;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use sha2::{Digest, Sha256};
@@ -34,8 +44,13 @@ use crate::proxy::redact_url;
 /// enough that a hostile or broken endpoint cannot fill the disk;
 /// raise it explicitly via [`DownloadOptions::max_bytes`].
 pub const DEFAULT_DOWNLOAD_MAX_BYTES: u64 = 2 * 1024 * 1024 * 1024;
-/// Default upload size cap, reflecting the whole-block payload.
+/// Default upload size cap on the total multipart payload. Uploads
+/// stream, so this bounds what is sent, not what is held in memory;
+/// raise it explicitly via [`UploadOptions::max_bytes`].
 pub const DEFAULT_UPLOAD_MAX_BYTES: u64 = 64 * 1024 * 1024;
+/// Default streaming-upload chunk size: one disk read and one body
+/// chunk per piece.
+pub const DEFAULT_UPLOAD_CHUNK_BYTES: usize = 64 * 1024;
 
 #[derive(Clone)]
 pub struct DownloadOptions {
@@ -123,8 +138,17 @@ pub struct DownloadReport {
 
 #[derive(Clone)]
 pub struct UploadOptions {
-    /// Hard cap on the assembled multipart payload in bytes.
+    /// Hard cap on the total multipart payload in bytes.
     pub max_bytes: u64,
+    /// Expected SHA-256 of the single file part, lowercase or
+    /// uppercase hex. Verified before sending; `None` skips the
+    /// check (the file is still hashed during the pre-scan so a
+    /// mid-upload change is caught). Setting this with zero or
+    /// multiple file parts is an error: there would be no single
+    /// digest to compare against.
+    pub expected_sha256: Option<String>,
+    /// Streaming chunk size in bytes (one disk read / body chunk).
+    pub chunk_bytes: usize,
     /// Extra request headers. Caller-supplied `Content-Type` /
     /// `Content-Length` are replaced by the multipart values.
     pub headers: Vec<(String, String)>,
@@ -135,6 +159,8 @@ impl Default for UploadOptions {
     fn default() -> Self {
         Self {
             max_bytes: DEFAULT_UPLOAD_MAX_BYTES,
+            expected_sha256: None,
+            chunk_bytes: DEFAULT_UPLOAD_CHUNK_BYTES,
             headers: Vec::new(),
             cancel: None,
         }
@@ -145,6 +171,8 @@ impl fmt::Debug for UploadOptions {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("UploadOptions")
             .field("max_bytes", &self.max_bytes)
+            .field("expected_sha256", &self.expected_sha256)
+            .field("chunk_bytes", &self.chunk_bytes)
             .field(
                 "headers",
                 &self
@@ -164,6 +192,16 @@ impl UploadOptions {
 
     pub fn max_bytes(mut self, max_bytes: u64) -> Self {
         self.max_bytes = max_bytes;
+        self
+    }
+
+    pub fn expected_sha256(mut self, hex: impl Into<String>) -> Self {
+        self.expected_sha256 = Some(hex.into());
+        self
+    }
+
+    pub fn chunk_bytes(mut self, chunk_bytes: usize) -> Self {
+        self.chunk_bytes = chunk_bytes;
         self
     }
 
@@ -194,8 +232,10 @@ impl MultipartField {
     }
 }
 
-/// One file part in a multipart upload. `data` is held in memory;
-/// see the module docs for the whole-block trade-off.
+/// One file part in a multipart upload. `data` is already held in
+/// memory by the caller; it is still sent chunk by chunk rather
+/// than assembled into a whole multipart body. For a file on disk,
+/// [`upload_file_multipart`] streams it without loading it.
 #[derive(Clone)]
 pub struct MultipartFile {
     pub field_name: String,
@@ -594,9 +634,55 @@ fn contains_subslice(haystack: &[u8], needle: &[u8]) -> bool {
             .any(|window| window == needle)
 }
 
+fn field_header(boundary: &str, field: &MultipartField) -> String {
+    format!(
+        "--{boundary}\r\nContent-Disposition: form-data; name=\"{}\"\r\n\r\n",
+        field.name
+    )
+}
+
+fn file_header(boundary: &str, field_name: &str, file_name: &str, content_type: &str) -> String {
+    let content_type = if content_type.trim().is_empty() {
+        "application/octet-stream"
+    } else {
+        content_type.trim()
+    };
+    format!(
+        "--{boundary}\r\nContent-Disposition: form-data; name=\"{field_name}\"; \
+         filename=\"{file_name}\"\r\nContent-Type: {content_type}\r\n\r\n"
+    )
+}
+
+fn closing_boundary(boundary: &str) -> String {
+    format!("--{boundary}--\r\n")
+}
+
+fn validate_field(field: &MultipartField) -> Result<(), WnclError> {
+    validate_disposition_value("field name", &field.name)
+}
+
+fn validate_file_meta(
+    field_name: &str,
+    file_name: &str,
+    content_type: &str,
+) -> Result<(), WnclError> {
+    validate_disposition_value("field name", field_name)?;
+    validate_disposition_value("file name", file_name)?;
+    if content_type.contains(['\r', '\n']) {
+        return Err(WnclError::InvalidConfig(
+            "multipart content type must contain no line break".into(),
+        ));
+    }
+    Ok(())
+}
+
 /// Assemble a `multipart/form-data` body by hand. Returns the
 /// boundary and the complete payload; the caller sets
 /// `Content-Type: multipart/form-data; boundary=<boundary>`.
+///
+/// Whole-block by design: prefer [`upload_multipart`] /
+/// [`upload_file_multipart`], which stream the same framing chunk
+/// by chunk without assembling it.
 pub fn build_multipart_body(
     fields: &[MultipartField],
     files: &[MultipartFile],
@@ -608,16 +694,10 @@ pub fn build_multipart_body(
         ));
     }
     for field in fields {
-        validate_disposition_value("field name", &field.name)?;
+        validate_field(field)?;
     }
     for file in files {
-        validate_disposition_value("field name", &file.field_name)?;
-        validate_disposition_value("file name", &file.file_name)?;
-        if file.content_type.contains(['\r', '\n']) {
-            return Err(WnclError::InvalidConfig(
-                "multipart content type must contain no line break".into(),
-            ));
-        }
+        validate_file_meta(&file.field_name, &file.file_name, &file.content_type)?;
     }
     // Bound the allocation before assembling: overhead per part is
     // small and fixed-shape, payload sizes are known up front.
@@ -637,56 +717,404 @@ pub fn build_multipart_body(
 
     let mut body = Vec::with_capacity((payload_bytes + overhead) as usize);
     for field in fields {
-        body.extend_from_slice(
-            format!(
-                "--{boundary}\r\nContent-Disposition: form-data; name=\"{}\"\r\n\r\n",
-                field.name
-            )
-            .as_bytes(),
-        );
+        body.extend_from_slice(field_header(&boundary, field).as_bytes());
         body.extend_from_slice(field.value.as_bytes());
         body.extend_from_slice(b"\r\n");
     }
     for file in files {
-        let content_type = if file.content_type.trim().is_empty() {
-            "application/octet-stream"
-        } else {
-            file.content_type.trim()
-        };
         body.extend_from_slice(
-            format!(
-                "--{boundary}\r\nContent-Disposition: form-data; name=\"{}\"; \
-                 filename=\"{}\"\r\nContent-Type: {content_type}\r\n\r\n",
-                file.field_name, file.file_name
+            file_header(
+                &boundary,
+                &file.field_name,
+                &file.file_name,
+                &file.content_type,
             )
             .as_bytes(),
         );
         body.extend_from_slice(&file.data);
         body.extend_from_slice(b"\r\n");
     }
-    body.extend_from_slice(format!("--{boundary}--\r\n").as_bytes());
+    body.extend_from_slice(closing_boundary(&boundary).as_bytes());
     if body.len() as u64 > max_bytes {
         return Err(WnclError::FileTooLarge { limit: max_bytes });
     }
     Ok((boundary, body))
 }
 
-/// Upload fields and in-memory files as one `multipart/form-data`
-/// POST. POST is never auto-retried by the unified client, so a
-/// failure here is reported, not replayed.
-pub async fn upload_multipart(
+/// Where one file part's bytes come from. Disk files are read in
+/// chunks twice (pre-scan, then streaming) and never loaded whole.
+#[derive(Clone)]
+enum PartSource {
+    Memory(Arc<[u8]>),
+    File {
+        path: PathBuf,
+        len: u64,
+        /// SHA-256 from the pre-scan; the producer re-hashes while
+        /// streaming and aborts if the file changed under it.
+        sha256: Option<String>,
+    },
+}
+
+#[derive(Clone)]
+struct UploadPart {
+    field_name: String,
+    file_name: String,
+    content_type: String,
+    len: u64,
+    source: PartSource,
+}
+
+impl UploadPart {
+    fn header(&self, boundary: &str) -> String {
+        file_header(
+            boundary,
+            &self.field_name,
+            &self.file_name,
+            &self.content_type,
+        )
+    }
+}
+
+/// Exact multipart payload length for the given framing, so the
+/// streaming request can announce `Content-Length` up front.
+fn multipart_total_len(fields: &[MultipartField], parts: &[UploadPart], boundary: &str) -> u64 {
+    let mut total = closing_boundary(boundary).len() as u64;
+    for field in fields {
+        total += field_header(boundary, field).len() as u64 + field.value.len() as u64 + 2;
+    }
+    for part in parts {
+        total += part.header(boundary).len() as u64 + part.len + 2;
+    }
+    total
+}
+
+/// Pre-scan a disk file chunk by chunk: byte count, SHA-256, and
+/// whether `boundary` occurs anywhere in it (including straddling
+/// a chunk edge). Aborts early once `max_bytes` is exceeded, so a
+/// file that grew after its stat check cannot stream unbounded.
+async fn scan_file(
+    path: &Path,
+    boundary: &str,
+    chunk_bytes: usize,
+    max_bytes: u64,
+) -> Result<(u64, String, bool), WnclError> {
+    let mut file = tokio::fs::File::open(path)
+        .await
+        .map_err(|e| io_err(&format!("open {}", path.display()), e))?;
+    let mut hasher = Sha256::new();
+    let mut total: u64 = 0;
+    let mut collision = false;
+    // Tail of the previous chunk, kept so a boundary split across
+    // reads is still detected.
+    let mut tail: Vec<u8> = Vec::new();
+    let mut buf = vec![0u8; chunk_bytes];
+    loop {
+        let n = file
+            .read(&mut buf)
+            .await
+            .map_err(|e| io_err(&format!("read {}", path.display()), e))?;
+        if n == 0 {
+            break;
+        }
+        let chunk = &buf[..n];
+        total += n as u64;
+        if total > max_bytes {
+            return Err(WnclError::FileTooLarge { limit: max_bytes });
+        }
+        hasher.update(chunk);
+        if !collision {
+            let mut window = std::mem::take(&mut tail);
+            window.extend_from_slice(chunk);
+            collision = contains_subslice(&window, boundary.as_bytes());
+            let keep = boundary.len().saturating_sub(1).min(window.len());
+            tail = window[window.len() - keep..].to_vec();
+        }
+    }
+    Ok((total, hex_encode(&hasher.finalize()), collision))
+}
+
+type ChunkSender = tokio::sync::mpsc::Sender<Result<Vec<u8>, WnclError>>;
+
+/// Producer task body: emit the multipart framing and payloads as
+/// bounded chunks. A send failure means the receiver is gone (the
+/// server answered early, or the request was cancelled); that is
+/// not itself an upload error, so the producer just stops and the
+/// request result decides. Real producer failures are recorded in
+/// `failure` (so the caller sees the precise error category) and
+/// also sent as an `Err` chunk to abort the body stream.
+async fn produce_multipart(
+    tx: ChunkSender,
+    fields: Vec<MultipartField>,
+    parts: Vec<UploadPart>,
+    boundary: String,
+    chunk_bytes: usize,
+    failure: Arc<Mutex<Option<WnclError>>>,
+) {
+    async fn send(tx: &ChunkSender, chunk: Vec<u8>) -> Result<(), ()> {
+        tx.send(Ok(chunk)).await.map_err(|_| ())
+    }
+    async fn send_sliced(tx: &ChunkSender, data: &[u8], chunk_bytes: usize) -> Result<(), ()> {
+        for slice in data.chunks(chunk_bytes.max(1)) {
+            send(tx, slice.to_vec()).await?;
+        }
+        Ok(())
+    }
+    async fn fail(
+        tx: &ChunkSender,
+        failure: &Arc<Mutex<Option<WnclError>>>,
+        err: WnclError,
+    ) -> Result<(), ()> {
+        let message = err.to_string();
+        *failure.lock().unwrap() = Some(err);
+        let _ = tx
+            .send(Err(WnclError::Transport(format!(
+                "upload stream aborted: {message}"
+            ))))
+            .await;
+        Err(())
+    }
+
+    let run = async {
+        for field in &fields {
+            send(&tx, field_header(&boundary, field).into_bytes()).await?;
+            send_sliced(&tx, field.value.as_bytes(), chunk_bytes).await?;
+            send(&tx, b"\r\n".to_vec()).await?;
+        }
+        for part in &parts {
+            send(&tx, part.header(&boundary).into_bytes()).await?;
+            match &part.source {
+                PartSource::Memory(data) => {
+                    send_sliced(&tx, data, chunk_bytes).await?;
+                }
+                PartSource::File { path, len, sha256 } => {
+                    let mut file = match tokio::fs::File::open(path).await {
+                        Ok(f) => f,
+                        Err(e) => {
+                            return fail(
+                                &tx,
+                                &failure,
+                                io_err(&format!("open {}", path.display()), e),
+                            )
+                            .await;
+                        }
+                    };
+                    let mut hasher = Sha256::new();
+                    let mut sent: u64 = 0;
+                    let mut buf = vec![0u8; chunk_bytes];
+                    loop {
+                        let n = match file.read(&mut buf).await {
+                            Ok(n) => n,
+                            Err(e) => {
+                                return fail(
+                                    &tx,
+                                    &failure,
+                                    io_err(&format!("read {}", path.display()), e),
+                                )
+                                .await;
+                            }
+                        };
+                        if n == 0 {
+                            break;
+                        }
+                        hasher.update(&buf[..n]);
+                        sent += n as u64;
+                        if sent > *len {
+                            return fail(
+                                &tx,
+                                &failure,
+                                WnclError::Io(format!(
+                                    "upload file grew while streaming: {}",
+                                    path.display()
+                                )),
+                            )
+                            .await;
+                        }
+                        send(&tx, buf[..n].to_vec()).await?;
+                    }
+                    let actual = hex_encode(&hasher.finalize());
+                    if sent != *len || sha256.as_deref().is_some_and(|want| want != actual) {
+                        return fail(
+                            &tx,
+                            &failure,
+                            WnclError::Io(format!(
+                                "upload file changed while streaming: {} \
+                                 (pre-scan {len} bytes sha256 {}, streamed {sent} bytes \
+                                 sha256 {actual})",
+                                path.display(),
+                                sha256.as_deref().unwrap_or("-")
+                            )),
+                        )
+                        .await;
+                    }
+                }
+            }
+            send(&tx, b"\r\n".to_vec()).await?;
+        }
+        send(&tx, closing_boundary(&boundary).into_bytes()).await
+    };
+    let _ = run.await;
+}
+
+/// Shared streaming-upload path for in-memory and on-disk parts.
+async fn upload_parts(
     client: &WnclClient,
     url: &str,
     fields: &[MultipartField],
-    files: &[MultipartFile],
+    mut parts: Vec<UploadPart>,
     options: &UploadOptions,
 ) -> Result<WnclResponse, WnclError> {
-    let (boundary, body) = build_multipart_body(fields, files, options.max_bytes)?;
+    if fields.is_empty() && parts.is_empty() {
+        return Err(WnclError::InvalidConfig(
+            "multipart upload needs at least one field or file".into(),
+        ));
+    }
+    if options.chunk_bytes == 0 || options.chunk_bytes > 16 * 1024 * 1024 {
+        // The chunk buffer is allocated up front; an unbounded
+        // value would defeat the point of streaming.
+        return Err(WnclError::InvalidConfig(
+            "upload chunk_bytes must be between 1 and 16 MiB".into(),
+        ));
+    }
+    if options.cancel.as_ref().is_some_and(|c| c.is_cancelled()) {
+        return Err(WnclError::Cancelled);
+    }
+    let expected = match &options.expected_sha256 {
+        Some(hex) => {
+            let lower = hex.trim().to_ascii_lowercase();
+            if lower.len() != 64 || !lower.bytes().all(|b| b.is_ascii_hexdigit()) {
+                return Err(WnclError::InvalidConfig(
+                    "expected_sha256 must be 64 hex characters".into(),
+                ));
+            }
+            if parts.len() != 1 {
+                return Err(WnclError::InvalidConfig(
+                    "expected_sha256 requires exactly one file part".into(),
+                ));
+            }
+            Some(lower)
+        }
+        None => None,
+    };
+    for field in fields {
+        validate_field(field)?;
+    }
+    for part in &parts {
+        validate_file_meta(&part.field_name, &part.file_name, &part.content_type)?;
+    }
+    // Rough cap check before touching disk: payload plus fixed
+    // per-part overhead. The exact total is checked again below.
+    let payload_bytes: u64 = fields
+        .iter()
+        .map(|f| f.value.len() as u64)
+        .chain(parts.iter().map(|p| p.len))
+        .sum();
+    let overhead = 512u64 * (fields.len() + parts.len() + 1) as u64;
+    if payload_bytes.saturating_add(overhead) > options.max_bytes {
+        return Err(WnclError::FileTooLarge {
+            limit: options.max_bytes,
+        });
+    }
+
+    // Boundary must not occur in any payload. In-memory payloads
+    // are checked directly; disk files are pre-scanned (which also
+    // yields the SHA-256 verified below). A collision lengthens
+    // the boundary and rescans — vanishingly rare, but a corrupt
+    // parse on the server is worse than a second read.
+    // Arc clones, not borrows: the scan loop below mutates `parts`
+    // (recording pre-scan digests) while re-checking these.
+    let memory_payloads: Vec<Arc<[u8]>> = parts
+        .iter()
+        .filter_map(|part| match &part.source {
+            PartSource::Memory(data) => Some(data.clone()),
+            PartSource::File { .. } => None,
+        })
+        .collect();
+    let initial_payloads: Vec<&[u8]> = fields
+        .iter()
+        .map(|f| f.value.as_bytes())
+        .chain(memory_payloads.iter().map(|d| &**d))
+        .collect();
+    let mut boundary = generate_boundary(&initial_payloads);
+    let mut boundary_resolved = false;
+    for _ in 0..32 {
+        // A lengthened boundary must be re-checked against every
+        // payload, in-memory ones included.
+        let mut collision = fields
+            .iter()
+            .any(|f| contains_subslice(f.value.as_bytes(), boundary.as_bytes()))
+            || memory_payloads
+                .iter()
+                .any(|p| contains_subslice(p, boundary.as_bytes()));
+        for part in &mut parts {
+            if let PartSource::File { path, len, sha256 } = &mut part.source {
+                let (scanned_len, scanned_sha, hit) =
+                    scan_file(path, &boundary, options.chunk_bytes, options.max_bytes).await?;
+                if scanned_len != *len {
+                    return Err(WnclError::Io(format!(
+                        "upload file changed size before streaming: {} \
+                         (stat {len} bytes, scanned {scanned_len} bytes)",
+                        path.display()
+                    )));
+                }
+                *sha256 = Some(scanned_sha);
+                collision |= hit;
+            }
+        }
+        if !collision {
+            boundary_resolved = true;
+            break;
+        }
+        boundary.push('x');
+    }
+    if !boundary_resolved {
+        // 32 lengthenings make this unreachable in practice; fail
+        // rather than send a body the server would mis-parse.
+        return Err(WnclError::InvalidConfig(
+            "could not find a multipart boundary absent from the upload".into(),
+        ));
+    }
+
+    // Checksum gate: verified from the pre-scan / in-memory digest
+    // before any byte is sent.
+    if let Some(expected) = &expected {
+        let actual = match &parts[0].source {
+            PartSource::Memory(data) => sha256_hex(data),
+            PartSource::File { sha256, .. } => sha256.clone().unwrap_or_default(),
+        };
+        if &actual != expected {
+            return Err(WnclError::ChecksumMismatch {
+                expected: expected.clone(),
+                actual,
+            });
+        }
+    }
+
+    let total_len = multipart_total_len(fields, &parts, &boundary);
+    if total_len > options.max_bytes {
+        return Err(WnclError::FileTooLarge {
+            limit: options.max_bytes,
+        });
+    }
     tracing::debug!(
         url = %redact_url(url),
-        body_len = body.len(),
-        "wncl multipart upload"
+        body_len = total_len,
+        chunk_bytes = options.chunk_bytes,
+        "wncl multipart upload (streaming)"
     );
+
+    // Bounded channel: at most a few chunks in flight, so memory
+    // is proportional to chunk size even if the network stalls.
+    let (tx, rx) = tokio::sync::mpsc::channel::<Result<Vec<u8>, WnclError>>(4);
+    let failure: Arc<Mutex<Option<WnclError>>> = Arc::new(Mutex::new(None));
+    let producer = tokio::spawn(produce_multipart(
+        tx,
+        fields.to_vec(),
+        parts,
+        boundary.clone(),
+        options.chunk_bytes,
+        failure.clone(),
+    ));
+
     let mut req = WnclRequest::new(Method::Post, url);
     for (k, v) in &options.headers {
         if !k.eq_ignore_ascii_case("content-type") && !k.eq_ignore_ascii_case("content-length") {
@@ -697,15 +1125,51 @@ pub async fn upload_multipart(
         "content-type".into(),
         format!("multipart/form-data; boundary={boundary}"),
     ));
-    req.body = Some(body);
-    client
-        .request_cancellable(req, options.cancel.clone())
-        .await
+    req.headers
+        .push(("content-length".into(), total_len.to_string()));
+    let result = client
+        .request_with_body_stream(req, rx, options.cancel.clone())
+        .await;
+    // The producer ends when the body is fully sent, aborted, or
+    // dropped (early response / cancellation); joining it here
+    // cannot deadlock because the request future above has already
+    // resolved and released the receiver side.
+    let _ = producer.await;
+    if let Some(err) = failure.lock().unwrap().take() {
+        return Err(err);
+    }
+    result
 }
 
-/// Upload one file from disk as a multipart part, plus optional plain
-/// fields. The file is read whole (see module docs); its size is
-/// checked against the cap before reading.
+/// Upload fields and in-memory files as one `multipart/form-data`
+/// POST, streamed chunk by chunk (see module docs). POST is never
+/// auto-retried, so a failure here is reported, not replayed.
+pub async fn upload_multipart(
+    client: &WnclClient,
+    url: &str,
+    fields: &[MultipartField],
+    files: &[MultipartFile],
+    options: &UploadOptions,
+) -> Result<WnclResponse, WnclError> {
+    let parts = files
+        .iter()
+        .map(|f| UploadPart {
+            field_name: f.field_name.clone(),
+            file_name: f.file_name.clone(),
+            content_type: f.content_type.clone(),
+            len: f.data.len() as u64,
+            source: PartSource::Memory(Arc::from(f.data.as_slice())),
+        })
+        .collect();
+    upload_parts(client, url, fields, parts, options).await
+}
+
+/// Upload one file from disk as a multipart part, plus optional
+/// plain fields. The file is streamed in
+/// [`UploadOptions::chunk_bytes`] pieces and never loaded whole;
+/// its size is checked against the cap before reading, and its
+/// SHA-256 is verified before sending when
+/// [`UploadOptions::expected_sha256`] is set.
 pub async fn upload_file_multipart(
     client: &WnclClient,
     url: &str,
@@ -728,15 +1192,22 @@ pub async fn upload_file_multipart(
             limit: options.max_bytes,
         });
     }
-    let data = tokio::fs::read(path)
-        .await
-        .map_err(|e| io_err(&format!("read {}", path.display()), e))?;
     let file_name = path
         .file_name()
         .map(|n| n.to_string_lossy().into_owned())
         .unwrap_or_else(|| "file".into());
-    let file = MultipartFile::new(field_name, file_name, guess_content_type(path), data);
-    upload_multipart(client, url, fields, &[file], options).await
+    let part = UploadPart {
+        field_name: field_name.to_string(),
+        file_name,
+        content_type: guess_content_type(path).to_string(),
+        len: meta.len(),
+        source: PartSource::File {
+            path: path.to_path_buf(),
+            len: meta.len(),
+            sha256: None,
+        },
+    };
+    upload_parts(client, url, fields, vec![part], options).await
 }
 
 fn guess_content_type(path: &Path) -> &'static str {
@@ -826,6 +1297,78 @@ mod tests {
             part_path(Path::new("/tmp/a.tar.gz")),
             PathBuf::from("/tmp/a.tar.gz.part")
         );
+    }
+
+    #[tokio::test]
+    async fn producer_streams_bounded_chunks_that_reassemble() {
+        let data: Vec<u8> = (0..10_000u32).map(|i| (i % 251) as u8).collect();
+        let fields = vec![MultipartField::text("title", "hello")];
+        let parts = vec![UploadPart {
+            field_name: "file".into(),
+            file_name: "a.bin".into(),
+            content_type: "application/octet-stream".into(),
+            len: data.len() as u64,
+            source: PartSource::Memory(Arc::from(data.as_slice())),
+        }];
+        let boundary = "----wncl-test-boundary".to_string();
+        let (tx, mut rx) = tokio::sync::mpsc::channel(4);
+        let failure = Arc::new(Mutex::new(None));
+        let producer = tokio::spawn(produce_multipart(
+            tx,
+            fields.clone(),
+            parts.clone(),
+            boundary.clone(),
+            1024,
+            failure.clone(),
+        ));
+        let mut chunks = Vec::new();
+        while let Some(chunk) = rx.recv().await {
+            chunks.push(chunk.unwrap());
+        }
+        producer.await.unwrap();
+        assert!(failure.lock().unwrap().is_none());
+        // 10_000 payload bytes at 1024/chunk plus framing chunks:
+        // proof the body was not assembled as one block.
+        assert!(chunks.len() >= 12, "got {} chunks", chunks.len());
+        assert!(
+            chunks.iter().all(|c| c.len() <= 1024),
+            "chunk sizes: {:?}",
+            chunks.iter().map(|c| c.len()).collect::<Vec<_>>()
+        );
+        let joined: Vec<u8> = chunks.concat();
+        let mut expected = Vec::new();
+        expected.extend_from_slice(field_header(&boundary, &fields[0]).as_bytes());
+        expected.extend_from_slice(b"hello\r\n");
+        expected.extend_from_slice(parts[0].header(&boundary).as_bytes());
+        expected.extend_from_slice(&data);
+        expected.extend_from_slice(b"\r\n");
+        expected.extend_from_slice(closing_boundary(&boundary).as_bytes());
+        assert_eq!(joined, expected);
+        assert_eq!(
+            joined.len() as u64,
+            multipart_total_len(&fields, &parts, &boundary)
+        );
+    }
+
+    #[tokio::test]
+    async fn scan_file_detects_boundary_straddling_chunks() {
+        let dir = std::env::temp_dir().join(format!("wncl-scan-test-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("data.bin");
+        let data = b"abc----wncl-boundaryxyz";
+        std::fs::write(&path, data).unwrap();
+        // Chunk size 4 splits the boundary across several reads.
+        let (len, sha, collision) = scan_file(&path, "----wncl-boundary", 4, 1 << 20)
+            .await
+            .unwrap();
+        assert_eq!(len, data.len() as u64);
+        assert_eq!(sha, sha256_hex(data));
+        assert!(collision);
+        let (_, _, clean) = scan_file(&path, "----wncl-absent", 4, 1 << 20)
+            .await
+            .unwrap();
+        assert!(!clean);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

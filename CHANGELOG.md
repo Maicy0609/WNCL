@@ -30,6 +30,20 @@ Added / Changed / Fixed / Security 分节（无内容的小节省略）。
   直接依赖，Cargo.lock 锁定）。新增 `DohQueryOptions`/
   `EdnsInfo`/`RecordType::Opt`/`encode_wire_query_with_options`
   与 `DohClient::with_dnssec_ok` 等 builder
+- 文件适配器流式上传：transport 新增
+  `WnclClient::request_with_body_stream`（channel 分块请求体、
+  不泄漏 reqwest 类型、流不可重放故不自动重试）；
+  `upload_multipart` / `upload_file_multipart` 改走有界 channel
+  分块生产者，文件分块读入不再整块组装，内存与 chunk 大小
+  成正比；`UploadOptions` 新增 `chunk_bytes` 与
+  `expected_sha256`（单文件 part，发送前预扫描校验、流式中
+  再哈希，文件被改动即中止），大小上限保留且预告
+  `Content-Length`
+- 文件适配器真实服务器实测（`#[ignore]` live 测试，串行限速）：
+  github.com/robots.txt Range 探针 206 后整文件下载与半程
+  `.part` 续传拼接 SHA-256 一致；httpbin.org/post multipart
+  流式上传回显内容与校验和一致（wikipedia.org / crates.io
+  实测忽略 Range 回 200，未采用）
 
 ### Changed
 

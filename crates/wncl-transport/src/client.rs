@@ -431,6 +431,68 @@ impl WnclClient {
         }
     }
 
+    /// Send a request whose body arrives chunk by chunk over a
+    /// channel, so large uploads never need full buffering. The
+    /// producer owns chunking and backpressure: a bounded channel
+    /// keeps memory proportional to channel capacity, not body
+    /// size. Sending an `Err` chunk aborts the body stream; the
+    /// server sees a truncated request.
+    ///
+    /// No automatic retries, whatever the method: the stream is
+    /// consumed once and cannot be replayed. `req.body` must be
+    /// `None` — the channel is the body. Callers that know the
+    /// total length should set `Content-Length` themselves;
+    /// without it the body goes out chunked (HTTP/1.1) or as
+    /// DATA frames (HTTP/2).
+    pub async fn request_with_body_stream(
+        &self,
+        req: WnclRequest,
+        chunks: tokio::sync::mpsc::Receiver<Result<Vec<u8>, WnclError>>,
+        cancel: Option<CancelToken>,
+    ) -> Result<WnclResponse, WnclError> {
+        validate_url(&req.url)?;
+        if req.body.is_some() {
+            return Err(WnclError::InvalidConfig(
+                "request_with_body_stream takes its body from the channel; \
+                 req.body must be None"
+                    .into(),
+            ));
+        }
+        if cancel.as_ref().is_some_and(|c| c.is_cancelled()) {
+            return Err(WnclError::Cancelled);
+        }
+        tracing::debug!(
+            method = req.method.as_str(),
+            url = %redact_url(&req.url),
+            "wncl request (streaming body)"
+        );
+        let stream = futures_util::stream::unfold(chunks, |mut rx| async move {
+            rx.recv().await.map(|chunk| (chunk, rx))
+        });
+        let mut builder = self.inner.request(
+            reqwest::Method::from_bytes(req.method.as_str().as_bytes())
+                .map_err(|e| WnclError::InvalidConfig(e.to_string()))?,
+            &req.url,
+        );
+        for (k, v) in &req.headers {
+            builder = builder.header(k, v);
+        }
+        builder = builder.body(reqwest::Body::wrap_stream(stream));
+        let send = async {
+            let resp = builder.send().await.map_err(map_reqwest_error)?;
+            self.read_response(resp).await
+        };
+        match &cancel {
+            Some(token) => {
+                tokio::select! {
+                    r = send => r,
+                    _ = token.cancelled() => Err(WnclError::Cancelled),
+                }
+            }
+            None => send.await,
+        }
+    }
+
     async fn sleep_cancellable(
         &self,
         delay: Duration,
@@ -654,6 +716,20 @@ mod tests {
             validate_url("ssh://git@example.com/repo.git"),
             Err(WnclError::InvalidUrl(_))
         ));
+    }
+
+    #[tokio::test]
+    async fn body_stream_rejects_buffered_body_without_network() {
+        let mut cfg = WnclConfig::default();
+        cfg.network.proxy_from_env = false;
+        let client = WnclClient::new(cfg).unwrap();
+        let (_tx, rx) = tokio::sync::mpsc::channel(1);
+        let req = WnclRequest::new(Method::Post, "https://example.com/upload").body(b"x".to_vec());
+        let err = client
+            .request_with_body_stream(req, rx, None)
+            .await
+            .unwrap_err();
+        assert!(matches!(err, WnclError::InvalidConfig(_)), "got {err:?}");
     }
 
     #[test]
