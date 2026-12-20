@@ -17,6 +17,11 @@ pub use wncl_adapters::{
     MailMessage, MailReceipt, MultipartField, MultipartFile, QueryResult, RecordData, RecordType,
     TableQuery, TimeAdapter, TimeSample, UploadOptions, build_multipart_body, download_file,
     sha256_hex, upload_file_multipart, upload_multipart,
+    ClockOffset, DatabaseAdapter, DnsQuestion, DnsRecord, DnsResponse, DohClient, DohTransport,
+    DownloadOptions, DownloadReport, GitAdapter, GitHubClient, JsonTimeFormat, JsonTimeSource,
+    MailAdapter, MailMessage, MailReceipt, MultipartField, MultipartFile, ParsedJsonTime,
+    QueryResult, RecordData, RecordType, TableQuery, TimeAdapter, TimeSample, UploadOptions,
+    build_multipart_body, download_file, sha256_hex, upload_file_multipart, upload_multipart,
 };
 pub use wncl_transport::{
     CancelToken, Method, ReconnectPolicy, WnclClient, WnclConfig, WnclError, WnclRequest,

@@ -25,6 +25,7 @@
 | — | `chore/ci-windows-release` | CI Windows job（test+build+`.exe` 冒烟+artifact）、tag 触发的 release workflow（Linux/Windows/macOS 二进制+源码包+SHA-256+草稿 Release） | 本地 YAML 校验+门禁全绿；CI/Release 实跑待推送后验证 | ✅ |
 | 收尾 B | `feat/doh-edns-idna` | DoH EDNS0 OPT（UDP size/DO 可配）+ JSON cd/do、DNSSEC AD/CD 与扩展 RCODE 解析、RFC 2308 负缓存、UTS #46 IDNA 转 punycode | 单元+mock 覆盖四项；真查询 cloudflare-dns.com/1.1.1.1 验证 AD 与 IDNA | 🔄 |
 | M5+ | `feat/file-streaming-real` | multipart 流式上传（分块生产者、预扫描校验和、大小上限）+ 真实 Range 续传与 multipart 上传实测 | github.com Range 206 续传拼接校验和一致、httpbin.org 回显校验和一致（live 测试 ignore、串行限速） | 🔄 本分支待审批合并 |
+| 收尾 D | `feat/time-json-adapter` | 通用 JSON 时间适配器：可配置 endpoint + 字段路径，Unix 秒/毫秒与 RFC 3339，CLI `--json-url/--field` | mock 覆盖两格式/缺字段/非法值；crates.io `updated_at` 实测解析链路（历史戳非校时，真校时源待批准新域名/服务商） | 🔄 |
 
 口径：
 

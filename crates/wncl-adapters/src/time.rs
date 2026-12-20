@@ -3,7 +3,9 @@
 //! This is **not NTP**. It estimates the offset between the local
 //! clock and a server's clock from either the HTTP `Date` response
 //! header (RFC 9110 IMF-fixdate, one-second granularity) or a JSON
-//! time API. Accuracy is bounded by round-trip time plus the header
+//! time API ([`JsonTimeSource`]: configurable endpoint, JSON field
+//! path, and Unix-seconds / Unix-milliseconds / RFC 3339 format).
+//! Accuracy is bounded by round-trip time plus the source
 //! granularity, which every result reports as an uncertainty instead
 //! of pretending to NTP-grade precision. Nothing here sets the
 //! system clock; callers decide what to do with the estimate.
@@ -72,6 +74,72 @@ impl ClockOffset {
     }
 }
 
+/// How a JSON time field is encoded.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum JsonTimeFormat {
+    /// Detect from the value: a number (or numeric string) is Unix
+    /// seconds, or milliseconds when its magnitude says so
+    /// (> 10^12); any other string is parsed as RFC 3339 / ISO 8601.
+    #[default]
+    Auto,
+    /// Unix seconds (number or numeric string, fraction allowed).
+    UnixSeconds,
+    /// Unix milliseconds (number or numeric string).
+    UnixMillis,
+    /// RFC 3339 timestamp string; an explicit offset or `Z` is
+    /// required, a naive local time is rejected rather than guessed.
+    Rfc3339,
+}
+
+/// A configurable JSON time source: which endpoint to GET, which
+/// field of the JSON body holds the time, and how it is encoded.
+///
+/// `field_path` is dot-separated (`data.now`, `items.0.updated_at`;
+/// a numeric segment indexes an array, a leading `$.` is optional).
+/// Without a field path the well-known key names documented on
+/// [`parse_json_time`] are tried, which keeps simple time APIs
+/// zero-config while still allowing arbitrary provider shapes.
+///
+/// The field must actually be the provider's *current* clock for
+/// the offset to mean anything: pointing this at a historical
+/// timestamp (a record's `updated_at`, say) parses fine and yields
+/// a huge, meaningless offset. WNCL cannot tell the difference, so
+/// choosing a genuine clock field is the caller's responsibility.
+#[derive(Debug, Clone)]
+pub struct JsonTimeSource {
+    /// HTTPS endpoint returning the JSON body (plain HTTP only for
+    /// loopback mocks, like every adapter endpoint).
+    pub endpoint: String,
+    /// Dot-separated field path, or `None` for well-known keys.
+    pub field_path: Option<String>,
+    /// Encoding of the field value.
+    pub format: JsonTimeFormat,
+}
+
+impl JsonTimeSource {
+    /// Source at `endpoint` with well-known-key detection and
+    /// [`JsonTimeFormat::Auto`].
+    pub fn new(endpoint: impl Into<String>) -> Self {
+        Self {
+            endpoint: endpoint.into(),
+            field_path: None,
+            format: JsonTimeFormat::Auto,
+        }
+    }
+
+    /// Read the time from `path` instead of a well-known key.
+    pub fn with_field_path(mut self, path: impl Into<String>) -> Self {
+        self.field_path = Some(path.into());
+        self
+    }
+
+    /// Pin the field encoding instead of auto-detecting it.
+    pub fn with_format(mut self, format: JsonTimeFormat) -> Self {
+        self.format = format;
+        self
+    }
+}
+
 /// HTTPS time adapter over the shared [`WnclClient`].
 #[derive(Debug, Clone)]
 pub struct TimeAdapter {
@@ -116,10 +184,25 @@ impl TimeAdapter {
         ))
     }
 
-    /// One sample from a JSON time API. Recognised shapes are
-    /// documented on [`parse_json_time`].
+    /// One sample from a JSON time API at `url`, detecting a
+    /// well-known field (see [`parse_json_time`]). For an arbitrary
+    /// provider shape use [`Self::sample_json_with`].
     pub async fn sample_json(&self, url: &str) -> Result<TimeSample, WnclError> {
-        let url = validate_endpoint(url, "time")?;
+        self.sample_json_with(&JsonTimeSource::new(url)).await
+    }
+
+    /// One sample from a configurable JSON time source: GET the
+    /// endpoint, read the configured field path, parse it in the
+    /// configured format. The uncertainty is half the round-trip
+    /// time plus half the field's own granularity (a whole-second
+    /// value contributes ±0.5 s, a millisecond value ±0.5 ms), so a
+    /// single sample never claims more precision than it has.
+    pub async fn sample_json_with(&self, source: &JsonTimeSource) -> Result<TimeSample, WnclError> {
+        let url = validate_endpoint(&source.endpoint, "time")?;
+        // Validate the path before spending a request on it.
+        if let Some(path) = &source.field_path {
+            field_path_segments(path)?;
+        }
         let req = WnclRequest::new(Method::Get, url.clone()).header("accept", "application/json");
         let before = local_unix_secs();
         let resp = self.client.request(req).await?;
@@ -128,24 +211,20 @@ impl TimeAdapter {
             return Err(crate::adapter::provider_error(resp.status, &resp.body));
         }
         let value = resp.json()?;
-        let server_secs = parse_json_time(&value).ok_or_else(|| {
-            WnclError::Transport(format!(
-                "unrecognised JSON time shape from {}",
-                redact_url(&url)
-            ))
+        let parsed = parse_json_time_source(&value, source).map_err(|err| match err {
+            // Keep the endpoint in the message: with several
+            // configured sources, "field missing" alone does not say
+            // which provider shape changed.
+            WnclError::Transport(msg) => {
+                WnclError::Transport(format!("{msg} (from {})", redact_url(&url)))
+            }
+            other => other,
         })?;
-        // A whole-second value was almost certainly truncated by
-        // the provider, same as a Date header: centre it.
-        let (server_secs, granularity) = if server_secs.fract() == 0.0 {
-            (server_secs + 0.5, 0.5)
-        } else {
-            (server_secs, 0.0)
-        };
         Ok(sample_from(
-            server_secs,
+            parsed.unix_secs,
             before,
             after,
-            granularity,
+            parsed.granularity_secs,
             redact_url(&url),
         ))
     }
@@ -159,6 +238,33 @@ impl TimeAdapter {
         samples: usize,
         interval: Duration,
     ) -> Result<ClockOffset, WnclError> {
+        self.estimate(samples, interval, || self.sample_date_header(url))
+            .await
+    }
+
+    /// Estimate the clock offset from `samples` serial JSON samples
+    /// of `source`, with the same spacing floor, count cap, median
+    /// and uncertainty reporting as [`Self::estimate_offset`].
+    pub async fn estimate_offset_json(
+        &self,
+        source: &JsonTimeSource,
+        samples: usize,
+        interval: Duration,
+    ) -> Result<ClockOffset, WnclError> {
+        self.estimate(samples, interval, || self.sample_json_with(source))
+            .await
+    }
+
+    async fn estimate<F, Fut>(
+        &self,
+        samples: usize,
+        interval: Duration,
+        mut sample: F,
+    ) -> Result<ClockOffset, WnclError>
+    where
+        F: FnMut() -> Fut,
+        Fut: std::future::Future<Output = Result<TimeSample, WnclError>>,
+    {
         if samples == 0 || samples > MAX_SAMPLES {
             return Err(WnclError::InvalidConfig(format!(
                 "samples must be 1..={MAX_SAMPLES}"
@@ -170,7 +276,7 @@ impl TimeAdapter {
             if i > 0 {
                 tokio::time::sleep(interval).await;
             }
-            collected.push(self.sample_date_header(url).await?);
+            collected.push(sample().await?);
         }
         Ok(summarise(collected))
     }
@@ -308,6 +414,219 @@ pub fn parse_json_time(value: &serde_json::Value) -> Option<f64> {
         }
     }
     None
+}
+
+/// A parsed JSON time value, centred in its granularity interval:
+/// a provider that truncates to whole seconds stamped some instant
+/// in `[value, value+1)`, so the midpoint is the least-biased point
+/// estimate and half the interval is irreducible uncertainty.
+#[derive(Debug, Clone, Copy)]
+pub struct ParsedJsonTime {
+    /// Server time as Unix seconds (midpoint of the granularity
+    /// interval).
+    pub unix_secs: f64,
+    /// Half the field's granularity in seconds: 0.5 for a
+    /// whole-second value, 0.0005 for a millisecond value, 0 when
+    /// the value carries a fraction of unknown precision.
+    pub granularity_secs: f64,
+}
+
+/// Plausible range for a *current-clock* field: 2000-01-01 to
+/// 2100-01-01 UTC. Outside it the value is almost certainly a
+/// seconds/milliseconds mix-up or not a clock at all, and reporting
+/// a multi-decade offset would be worse than an honest error.
+const PLAUSIBLE_MIN_UNIX_SECS: f64 = 946_684_800.0;
+const PLAUSIBLE_MAX_UNIX_SECS: f64 = 4_102_444_800.0;
+
+/// Split a configured field path into segments, rejecting shapes
+/// that cannot mean anything (`""`, `a..b`, `.a`, `a.`). A leading
+/// `$.` is accepted and stripped.
+fn field_path_segments(path: &str) -> Result<Vec<&str>, WnclError> {
+    let trimmed = path.strip_prefix("$.").unwrap_or(path);
+    if trimmed.is_empty() || trimmed.split('.').any(|seg| seg.is_empty()) {
+        return Err(WnclError::InvalidConfig(format!(
+            "invalid JSON time field path {path:?}: want dot-separated segments like \"data.now\""
+        )));
+    }
+    Ok(trimmed.split('.').collect())
+}
+
+/// Resolve `path` against `value`: object keys by name, array
+/// elements by numeric segment. `None` when any step is absent or
+/// the container type does not match the segment.
+fn json_at_path<'a>(value: &'a serde_json::Value, path: &str) -> Option<&'a serde_json::Value> {
+    let mut current = value;
+    for segment in field_path_segments(path).ok()? {
+        current = match current {
+            serde_json::Value::Object(map) => map.get(segment)?,
+            serde_json::Value::Array(items) => items.get(segment.parse::<usize>().ok()?)?,
+            _ => return None,
+        };
+    }
+    Some(current)
+}
+
+/// Extract and parse the time field of `value` as configured by
+/// `source`. Missing fields and unparseable or implausible values
+/// are distinct errors, so a provider shape change is diagnosable
+/// from the message alone.
+pub fn parse_json_time_source(
+    value: &serde_json::Value,
+    source: &JsonTimeSource,
+) -> Result<ParsedJsonTime, WnclError> {
+    let field = match &source.field_path {
+        Some(path) => {
+            field_path_segments(path)?;
+            json_at_path(value, path).ok_or_else(|| {
+                WnclError::Transport(format!("JSON time field {path:?} not present in response"))
+            })?
+        }
+        None if source.format == JsonTimeFormat::Auto => {
+            // Preserve the original well-known-key behaviour exactly.
+            let secs = parse_json_time(value)
+                .ok_or_else(|| WnclError::Transport("unrecognised JSON time shape".to_string()))?;
+            return centred(secs, secs.fract() == 0.0);
+        }
+        None => well_known_field(value)
+            .ok_or_else(|| WnclError::Transport("unrecognised JSON time shape".to_string()))?,
+    };
+    parse_json_time_value(field, source.format)
+}
+
+/// First well-known time field present in `value`, in the same
+/// priority order as [`parse_json_time`].
+fn well_known_field(value: &serde_json::Value) -> Option<&serde_json::Value> {
+    let obj = value.as_object()?;
+    [
+        "unixtime",
+        "unix_time",
+        "unixTime",
+        "timestamp",
+        "currentUnixTime",
+        "epoch",
+        "now",
+        "datetime",
+        "utc_datetime",
+        "dateTime",
+        "currentDateTime",
+        "iso8601",
+        "time",
+    ]
+    .iter()
+    .find_map(|key| obj.get(*key))
+}
+
+/// Parse one JSON value as a time in `format`. See
+/// [`JsonTimeFormat`] for what each format accepts.
+pub fn parse_json_time_value(
+    field: &serde_json::Value,
+    format: JsonTimeFormat,
+) -> Result<ParsedJsonTime, WnclError> {
+    let invalid =
+        |what: &str| WnclError::Transport(format!("invalid JSON time value {field}: {what}"));
+    match format {
+        JsonTimeFormat::UnixSeconds => {
+            let n = numeric_field(field).ok_or_else(|| invalid("want Unix seconds"))?;
+            centred(n, n.fract() == 0.0)
+        }
+        JsonTimeFormat::UnixMillis => {
+            let n = numeric_field(field).ok_or_else(|| invalid("want Unix milliseconds"))?;
+            // An integer millisecond value was truncated to 1 ms:
+            // centre it and carry ±0.5 ms, not ±0.5 s.
+            let whole_ms = n.fract() == 0.0;
+            let parsed = centred(n / 1000.0, false)?;
+            Ok(ParsedJsonTime {
+                unix_secs: parsed.unix_secs + if whole_ms { 0.0005 } else { 0.0 },
+                granularity_secs: if whole_ms { 0.0005 } else { 0.0 },
+            })
+        }
+        JsonTimeFormat::Rfc3339 => {
+            let text = field
+                .as_str()
+                .ok_or_else(|| invalid("want an RFC 3339 string"))?;
+            parse_rfc3339(text).ok_or_else(|| invalid("not an RFC 3339 timestamp with offset"))
+        }
+        JsonTimeFormat::Auto => {
+            if let Some(n) = numeric_field(field) {
+                // Magnitude discriminator, as in parse_json_time.
+                if n.abs() > 1e12 {
+                    parse_json_time_value(field, JsonTimeFormat::UnixMillis)
+                } else {
+                    centred(n, n.fract() == 0.0)
+                }
+            } else if let Some(text) = field.as_str() {
+                parse_rfc3339(text)
+                    .or_else(|| {
+                        // Lenient fallback for naive ISO 8601 (read
+                        // as UTC, documented on parse_json_time);
+                        // explicit Rfc3339 stays strict.
+                        parse_iso8601(text).and_then(|secs| centred(secs, secs.fract() == 0.0).ok())
+                    })
+                    .ok_or_else(|| invalid("not a Unix timestamp or ISO 8601 string"))
+            } else {
+                Err(invalid("want a number or timestamp string"))
+            }
+        }
+    }
+}
+
+/// Numeric field value: a JSON number, or a string that parses as
+/// one. Non-finite results (a string `"inf"`) are rejected.
+fn numeric_field(field: &serde_json::Value) -> Option<f64> {
+    let n = match field {
+        serde_json::Value::Number(_) => field.as_f64()?,
+        serde_json::Value::String(text) => text.trim().parse::<f64>().ok()?,
+        _ => return None,
+    };
+    n.is_finite().then_some(n)
+}
+
+/// Centre a whole-second value in its truncation interval and
+/// enforce the plausible-clock range.
+fn centred(unix_secs: f64, whole_second: bool) -> Result<ParsedJsonTime, WnclError> {
+    if !unix_secs.is_finite()
+        || !(PLAUSIBLE_MIN_UNIX_SECS..PLAUSIBLE_MAX_UNIX_SECS).contains(&unix_secs)
+    {
+        return Err(WnclError::Transport(format!(
+            "implausible JSON time value {unix_secs}: outside 2000..2100, \
+             check for a seconds/milliseconds mix-up or a non-clock field"
+        )));
+    }
+    Ok(ParsedJsonTime {
+        unix_secs: unix_secs + if whole_second { 0.5 } else { 0.0 },
+        granularity_secs: if whole_second { 0.5 } else { 0.0 },
+    })
+}
+
+/// Strict RFC 3339: `YYYY-MM-DDTHH:MM:SS(.fraction)?` with `Z` or a
+/// `±HH:MM` offset. Granularity follows the fraction digits: no
+/// fraction means whole-second truncation (±0.5 s), `.123` means
+/// millisecond truncation (±0.5 ms), and so on.
+fn parse_rfc3339(text: &str) -> Option<ParsedJsonTime> {
+    let bytes = text.as_bytes();
+    // RFC 3339 allows lowercase t/z; a space separator is only an
+    // agreement between parties, not the grammar, so reject it here.
+    if bytes.len() < 20 || !matches!(bytes[10], b'T' | b't') {
+        return None;
+    }
+    let has_offset = matches!(bytes[bytes.len() - 1], b'Z' | b'z')
+        || (bytes.len() >= 6
+            && matches!(bytes[bytes.len() - 6], b'+' | b'-')
+            && bytes[bytes.len() - 3] == b':');
+    if !has_offset {
+        return None;
+    }
+    let secs = parse_iso8601(&text.replacen('t', "T", 1))?;
+    let fraction_digits = text
+        .split_once('.')
+        .map(|(_, rest)| rest.chars().take_while(|c| c.is_ascii_digit()).count())
+        .unwrap_or(0);
+    let granularity = 0.5 * 10f64.powi(-(fraction_digits as i32));
+    let parsed = centred(secs, false).ok()?;
+    Some(ParsedJsonTime {
+        unix_secs: parsed.unix_secs + granularity,
+        granularity_secs: granularity,
+    })
 }
 
 /// Parse an ISO 8601 timestamp: `YYYY-MM-DD[T ]HH:MM:SS(.fff)?`
@@ -645,6 +964,137 @@ mod tests {
         assert_eq!(parse_json_time(&v), Some(1_700_000_000.0));
         assert_eq!(parse_json_time(&serde_json::json!({"nope": 1})), None);
         assert_eq!(parse_json_time(&serde_json::json!([1, 2])), None);
+    }
+
+    #[test]
+    fn json_source_field_paths() {
+        let v = serde_json::json!({"data": {"now": 1700000000}});
+        let src = JsonTimeSource::new("https://example.com/t").with_field_path("data.now");
+        let parsed = parse_json_time_source(&v, &src).unwrap();
+        // Whole-second value centred, ±0.5 s granularity.
+        assert_eq!(parsed.unix_secs, 1_700_000_000.5);
+        assert_eq!(parsed.granularity_secs, 0.5);
+
+        // Array index segment and optional $. prefix.
+        let v = serde_json::json!({"items": [{"updated_at": "2023-11-14T22:13:20Z"}]});
+        let src = JsonTimeSource::new("https://example.com/t")
+            .with_field_path("$.items.0.updated_at")
+            .with_format(JsonTimeFormat::Rfc3339);
+        let parsed = parse_json_time_source(&v, &src).unwrap();
+        assert_eq!(parsed.unix_secs, 1_700_000_000.5);
+        assert_eq!(parsed.granularity_secs, 0.5);
+
+        // Missing field is its own error, naming the path.
+        let src = JsonTimeSource::new("https://example.com/t").with_field_path("data.missing");
+        let err = parse_json_time_source(&v, &src).unwrap_err();
+        assert!(err.to_string().contains("data.missing"), "{err}");
+
+        // Malformed paths are config errors, not parse failures.
+        for bad in ["", "a..b", ".a", "a.", "$."] {
+            let src = JsonTimeSource::new("https://example.com/t").with_field_path(bad);
+            let err = parse_json_time_source(&v, &src).unwrap_err();
+            assert!(
+                matches!(err, WnclError::InvalidConfig(_)),
+                "{bad:?}: {err:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn json_source_formats() {
+        let at = |value: serde_json::Value, format: JsonTimeFormat| {
+            parse_json_time_value(&value, format)
+        };
+        // Unix seconds, fractional: no granularity claimed.
+        let p = at(
+            serde_json::json!(1700000000.25),
+            JsonTimeFormat::UnixSeconds,
+        )
+        .unwrap();
+        assert_eq!((p.unix_secs, p.granularity_secs), (1_700_000_000.25, 0.0));
+        // Unix milliseconds, integer: centred at ±0.5 ms.
+        let p = at(
+            serde_json::json!(1700000000123i64),
+            JsonTimeFormat::UnixMillis,
+        )
+        .unwrap();
+        assert!((p.unix_secs - 1_700_000_000.123_5).abs() < 1e-6, "{p:?}");
+        assert_eq!(p.granularity_secs, 0.0005);
+        // Numeric strings work in both.
+        assert!(at(serde_json::json!("1700000000"), JsonTimeFormat::UnixSeconds).is_ok());
+        assert!(
+            at(
+                serde_json::json!("1700000000000"),
+                JsonTimeFormat::UnixMillis
+            )
+            .is_ok()
+        );
+        // RFC 3339 with fraction: granularity follows the digits.
+        let p = at(
+            serde_json::json!("2023-11-14T22:13:20.123+00:00"),
+            JsonTimeFormat::Rfc3339,
+        )
+        .unwrap();
+        assert!((p.unix_secs - 1_700_000_000.123_5).abs() < 1e-6, "{p:?}");
+        assert_eq!(p.granularity_secs, 0.0005);
+        // Auto: magnitude picks millis, strings fall through to dates.
+        let p = at(serde_json::json!(1700000000000i64), JsonTimeFormat::Auto).unwrap();
+        assert_eq!(p.granularity_secs, 0.0005);
+        let p = at(
+            serde_json::json!("2023-11-14T22:13:20Z"),
+            JsonTimeFormat::Auto,
+        )
+        .unwrap();
+        assert_eq!(p.unix_secs, 1_700_000_000.5);
+    }
+
+    #[test]
+    fn json_source_rejects_invalid_values() {
+        let at = |value: serde_json::Value, format: JsonTimeFormat| {
+            parse_json_time_value(&value, format)
+        };
+        // Seconds/milliseconds mix-ups land outside the plausible
+        // clock range in both directions.
+        assert!(
+            at(
+                serde_json::json!(1700000000000i64),
+                JsonTimeFormat::UnixSeconds
+            )
+            .is_err()
+        );
+        assert!(at(serde_json::json!(1700000000), JsonTimeFormat::UnixMillis).is_err());
+        // Wrong types and garbage.
+        assert!(at(serde_json::json!("soon"), JsonTimeFormat::Auto).is_err());
+        assert!(at(serde_json::json!(true), JsonTimeFormat::Auto).is_err());
+        assert!(at(serde_json::json!(null), JsonTimeFormat::UnixSeconds).is_err());
+        assert!(at(serde_json::json!({"t": 1}), JsonTimeFormat::Auto).is_err());
+        assert!(at(serde_json::json!("inf"), JsonTimeFormat::UnixSeconds).is_err());
+        assert!(at(serde_json::json!(-5), JsonTimeFormat::Auto).is_err());
+        // Strict RFC 3339: naive and space-separated are rejected,
+        // even though Auto's lenient fallback accepts naive-as-UTC.
+        assert!(
+            at(
+                serde_json::json!("2023-11-14T22:13:20"),
+                JsonTimeFormat::Rfc3339
+            )
+            .is_err()
+        );
+        assert!(
+            at(
+                serde_json::json!("2023-11-14 22:13:20Z"),
+                JsonTimeFormat::Rfc3339
+            )
+            .is_err()
+        );
+        assert!(
+            at(
+                serde_json::json!("2023-11-14T22:13:20"),
+                JsonTimeFormat::Auto
+            )
+            .is_ok()
+        );
+        // A number is not an RFC 3339 string.
+        assert!(at(serde_json::json!(1700000000), JsonTimeFormat::Rfc3339).is_err());
     }
 
     #[test]

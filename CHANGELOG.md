@@ -44,6 +44,20 @@ Added / Changed / Fixed / Security 分节（无内容的小节省略）。
   `.part` 续传拼接 SHA-256 一致；httpbin.org/post multipart
   流式上传回显内容与校验和一致（wikipedia.org / crates.io
   实测忽略 Range 回 200，未采用）
+- 通用 JSON 时间适配器：`JsonTimeSource` 可配置 endpoint +
+  JSON 字段路径（点分段、数组下标、`$.` 前缀可选）+ 格式
+  （Unix 秒 / Unix 毫秒 / RFC 3339 / 自动识别），
+  `sample_json_with` 单采样与 `estimate_offset_json` 多采样中位
+  估计与 Date 头路径共用同一 `TimeSample` / `ClockOffset`
+  结构；不确定度按字段粒度如实计算（整秒 ±0.5 s、毫秒
+  ±0.5 ms，叠加 RTT/2），字段缺失与非法/不合理值（秒毫秒
+  混淆落在 2000–2100 之外）分别报错。CLI 新增
+  `wncl time --json-url URL [--field PATH] [--format ...]
+  [--samples N]`，输出补 `uncertainty_secs` 与 `source`。
+  已用已批准域名 crates.io API 的 `crate.updated_at`
+  （RFC 3339）实测 JSON 解析链路——那是历史时间戳、不是当前
+  时钟，只验证解析不验证校时；真 JSON 校时源仍待维护者批准
+  新域名或给服务商（worldtimeapi.org 已失败且不再测）
 
 ### Changed
 

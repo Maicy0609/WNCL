@@ -103,11 +103,30 @@ enum Command {
         #[arg(long = "type", default_value = "A")]
         record_type: String,
     },
-    /// Estimate server time from an HTTPS Date header.
+    /// Estimate server time from an HTTPS Date header, or from a
+    /// JSON time field with --json-url. Not NTP: the printed
+    /// uncertainty bounds the estimate.
     Time {
         /// https:// URL whose Date header is sampled.
-        #[arg(default_value = "https://example.com/")]
+        #[arg(default_value = "https://example.com/", conflicts_with = "json_url")]
         url: String,
+        /// https:// URL returning JSON with a current-clock field.
+        #[arg(long = "json-url")]
+        json_url: Option<String>,
+        /// Dot-separated JSON field path holding the time
+        /// (e.g. data.now, items.0.updated_at). Without it,
+        /// well-known keys (unixtime, timestamp, datetime, ...) are
+        /// detected. The field must be the provider's current
+        /// clock; a historical timestamp yields a meaningless offset.
+        #[arg(long, requires = "json_url")]
+        field: Option<String>,
+        /// Encoding of the JSON time field.
+        #[arg(long, value_enum, default_value_t = TimeFormat::Auto, requires = "json_url")]
+        format: TimeFormat,
+        /// Samples to take (1-15, serial); above 1 the median
+        /// offset and spread are reported.
+        #[arg(long, default_value_t = 1)]
+        samples: usize,
     },
     /// Print a shell completion script to stdout.
     Completions {
@@ -140,6 +159,30 @@ impl From<Target> for CheckTarget {
             Target::Http2 => CheckTarget::Http2,
             Target::Websocket => CheckTarget::WebSocket,
             Target::Doh => CheckTarget::Doh,
+        }
+    }
+}
+
+#[derive(Clone, Copy, ValueEnum)]
+enum TimeFormat {
+    /// Detect: number = Unix seconds/millis by magnitude,
+    /// string = RFC 3339 / ISO 8601.
+    Auto,
+    /// Unix seconds.
+    UnixSeconds,
+    /// Unix milliseconds.
+    UnixMillis,
+    /// RFC 3339 string with offset or Z.
+    Rfc3339,
+}
+
+impl From<TimeFormat> for wncl_core::JsonTimeFormat {
+    fn from(f: TimeFormat) -> Self {
+        match f {
+            TimeFormat::Auto => wncl_core::JsonTimeFormat::Auto,
+            TimeFormat::UnixSeconds => wncl_core::JsonTimeFormat::UnixSeconds,
+            TimeFormat::UnixMillis => wncl_core::JsonTimeFormat::UnixMillis,
+            TimeFormat::Rfc3339 => wncl_core::JsonTimeFormat::Rfc3339,
         }
     }
 }
@@ -317,15 +360,59 @@ async fn run(cli: Cli) -> Result<u8, WnclError> {
             }
             Ok(EXIT_OK)
         }
-        Command::Time { url } => {
+        Command::Time {
+            url,
+            json_url,
+            field,
+            format,
+            samples,
+        } => {
             let time = wncl_core::TimeAdapter::new(client.clone());
-            let sample = time.sample_date_header(&url).await?;
-            println!(
-                "server_unix={:.3} offset_secs={:.3} rtt_ms={:.1}",
-                sample.server_unix_secs,
-                sample.offset_secs,
-                sample.rtt.as_secs_f64() * 1000.0
-            );
+            let interval = std::time::Duration::from_millis(500);
+            if samples == 1 {
+                let sample = match &json_url {
+                    Some(json_url) => {
+                        let mut source = wncl_core::JsonTimeSource::new(json_url.clone())
+                            .with_format(format.into());
+                        if let Some(field) = &field {
+                            source = source.with_field_path(field.clone());
+                        }
+                        time.sample_json_with(&source).await?
+                    }
+                    None => time.sample_date_header(&url).await?,
+                };
+                println!(
+                    "server_unix={:.3} offset_secs={:.3} uncertainty_secs=±{:.3} rtt_ms={:.1} source={}",
+                    sample.server_unix_secs,
+                    sample.offset_secs,
+                    sample.uncertainty_secs,
+                    sample.rtt.as_secs_f64() * 1000.0,
+                    sample.source
+                );
+            } else {
+                let estimate = match &json_url {
+                    Some(json_url) => {
+                        let mut source = wncl_core::JsonTimeSource::new(json_url.clone())
+                            .with_format(format.into());
+                        if let Some(field) = &field {
+                            source = source.with_field_path(field.clone());
+                        }
+                        time.estimate_offset_json(&source, samples, interval)
+                            .await?
+                    }
+                    None => time.estimate_offset(&url, samples, interval).await?,
+                };
+                println!(
+                    "server_unix={:.3} offset_secs={:.3} uncertainty_secs=±{:.3} samples={} spread_secs={:.3} median_rtt_ms={:.1} source={}",
+                    estimate.estimated_server_unix_secs(),
+                    estimate.offset_secs,
+                    estimate.uncertainty_secs,
+                    estimate.samples,
+                    estimate.spread_secs,
+                    estimate.median_rtt.as_secs_f64() * 1000.0,
+                    estimate.source
+                );
+            }
             Ok(EXIT_OK)
         }
         Command::Completions { .. } => unreachable!("handled before config load"),
