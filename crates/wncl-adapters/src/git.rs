@@ -739,8 +739,12 @@ impl GitAdapter {
     }
 
     fn classify_remote(&self, remote: &str) -> Result<(String, NetworkNeed), WnclError> {
+        // Backslash covers Windows paths (C:\repo\bare.git), which
+        // contain no '/' and would otherwise be misread as a remote
+        // name and rejected by validate_remote_name.
         let looks_like_url_or_path = remote.contains("://")
             || remote.contains('/')
+            || remote.contains('\\')
             || is_scp_like(remote)
             || remote.contains("::");
         if looks_like_url_or_path {
@@ -1352,6 +1356,24 @@ mod tests {
         let cmd = adapter.build_status(Path::new("/tmp/repo")).unwrap();
         assert_eq!(env_value(&cmd, "WNCL_GIT_TOKEN"), None);
         assert_eq!(env_value(&cmd, "GIT_CONFIG_COUNT"), None);
+    }
+
+    #[test]
+    fn windows_path_remote_is_local_not_a_remote_name() {
+        // Regression: C:\\...\\bare.git contains no '/', so it was
+        // misclassified as a remote name and rejected on Windows CI.
+        let adapter = adapter_with_proxy_and_token();
+        let cmd = adapter
+            .build_push(
+                Path::new("/tmp/repo"),
+                r"C:\Users\runner\Temp\bare.git",
+                Some("main"),
+                &PushOptions::default(),
+            )
+            .unwrap();
+        assert!(cmd.args().iter().any(|a| a.contains("bare.git")));
+        // Local push must not receive the token.
+        assert_eq!(env_value(&cmd, "WNCL_GIT_TOKEN"), None);
     }
 
     #[test]

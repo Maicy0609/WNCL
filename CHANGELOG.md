@@ -80,6 +80,9 @@ Added / Changed / Fixed / Security 分节（无内容的小节省略）。
 
 ### Fixed
 
+- Windows 本地路径 remote（`C:\...\bare.git`）被误判为 remote
+  名字遭拒（CI windows job 首跑抓到）：classify_remote 认反斜杠
+
 - CLI 管道输出 broken pipe panic（恢复 SIGPIPE 默认行为）
 
 ## [0.1.0] - 2026-12-20
