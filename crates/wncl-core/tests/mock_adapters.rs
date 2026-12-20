@@ -390,3 +390,80 @@ async fn time_json_and_head_fallback_against_mock() {
     assert!(requests[1].starts_with("HEAD / "), "{}", requests[1]);
     assert!(requests[2].starts_with("GET / "), "{}", requests[2]);
 }
+
+#[tokio::test]
+async fn time_json_source_against_mock() {
+    use wncl_core::{JsonTimeFormat, JsonTimeSource};
+
+    let now = wncl_core::time::local_unix_secs() as i64;
+    let json = |body: String| (200, vec![("content-type", "application/json".into())], body);
+    let (base, captured) = mock_provider(vec![
+        // Nested Unix-millis field.
+        json(format!(r#"{{"data":{{"now_ms":{}}}}}"#, now * 1000)),
+        // RFC 3339 field for the multi-sample estimate (x3, one skewed).
+        json(format!(r#"{{"clock":{{"utc":"{}"}}}}"#, rfc3339_utc(now))),
+        json(format!(
+            r#"{{"clock":{{"utc":"{}"}}}}"#,
+            rfc3339_utc(now + 100)
+        )),
+        json(format!(r#"{{"clock":{{"utc":"{}"}}}}"#, rfc3339_utc(now))),
+        // Missing field, then an implausible value.
+        json(r#"{"data":{}}"#.into()),
+        json(r#"{"data":{"now_ms":42}}"#.into()),
+    ])
+    .await;
+    let time = TimeAdapter::new(direct_client());
+
+    let millis = JsonTimeSource::new(format!("{base}/t"))
+        .with_field_path("data.now_ms")
+        .with_format(JsonTimeFormat::UnixMillis);
+    let sample = time.sample_json_with(&millis).await.unwrap();
+    assert!(sample.offset_secs.abs() < 2.0, "{sample:?}");
+    // Millisecond granularity: uncertainty is RTT-bound, far below
+    // the ±0.5 s a whole-second field would force.
+    assert!(sample.uncertainty_secs < 0.5, "{sample:?}");
+
+    let rfc = JsonTimeSource::new(format!("{base}/t"))
+        .with_field_path("clock.utc")
+        .with_format(JsonTimeFormat::Rfc3339);
+    let estimate = time
+        .estimate_offset_json(&rfc, 3, Duration::from_millis(200))
+        .await
+        .unwrap();
+    assert_eq!(estimate.samples, 3);
+    assert!(estimate.offset_secs.abs() < 2.0, "{estimate:?}");
+    assert!(estimate.spread_secs > 90.0, "{estimate:?}");
+    assert!(estimate.uncertainty_secs >= 0.5, "{estimate:?}");
+
+    let err = time.sample_json_with(&millis).await.unwrap_err();
+    assert!(err.to_string().contains("data.now_ms"), "{err}");
+    let err = time.sample_json_with(&millis).await.unwrap_err();
+    assert!(err.to_string().contains("implausible"), "{err}");
+
+    assert_eq!(captured.lock().unwrap().len(), 6);
+}
+
+/// Format Unix seconds as an RFC 3339 UTC string via the adapter's
+/// own IMF-fixdate formatter's inverse path is overkill; build it
+/// from the civil date the test already trusts.
+fn rfc3339_utc(unix_secs: i64) -> String {
+    // Reuse format_http_date ("Sun, 06 Nov 1994 08:49:37 GMT") and
+    // translate month names, avoiding a second calendar here.
+    let http = format_http_date(unix_secs);
+    let parts: Vec<&str> = http.split(' ').collect();
+    let month = match parts[2] {
+        "Jan" => 1,
+        "Feb" => 2,
+        "Mar" => 3,
+        "Apr" => 4,
+        "May" => 5,
+        "Jun" => 6,
+        "Jul" => 7,
+        "Aug" => 8,
+        "Sep" => 9,
+        "Oct" => 10,
+        "Nov" => 11,
+        _ => 12,
+    };
+    format!("{}-{:02}-{}T{}Z", parts[3], month, parts[1], parts[4])
+}

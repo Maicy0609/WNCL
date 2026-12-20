@@ -26,8 +26,12 @@ HTTPS 必需、明文 HTTP 仅 loopback mock/dev；凭据只读环境变量；
 服务商错误脱敏截断后映射为 `WnclError::ProviderError`）：
 
 - Time：`Date` 头（IMF-fixdate，兼收 RFC 850 / asctime）或
-  JSON 时间 API 采样，串行限速、多次取中位，报告偏差与
-  不确定度；不等价于 NTP，不改系统时钟。
+  JSON 时间 API 采样（`JsonTimeSource` 可配置 endpoint +
+  字段路径 + Unix 秒/毫秒/RFC 3339 格式），串行限速、多次
+  取中位，报告偏差与不确定度（按字段粒度如实计算）；
+  不等价于 NTP，不改系统时钟。JSON 字段必须是服务商当前
+  时钟，历史时间戳（如记录的 `updated_at`）只能验证解析、
+  不能校时。
 - Mail：Resend 风格 `POST {from,to,subject,text,html}` +
   Bearer token（`WNCL_MAIL_TOKEN`），可选幂等键；POST 不自动
   重试防重复投递；不等价于 SMTP。
@@ -148,7 +152,7 @@ DoH Adapter（`wncl-core::doh`，M3）是第一个正式 Adapter，
 | `wncl request URL` | 通过 WNCL 发送 HTTP 请求 |
 | `wncl config show` | 查看脱敏后的配置（含来源路径） |
 | `wncl doh NAME` | DoH 查询（WNCL 内部） |
-| `wncl time [URL]` | HTTPS Date 头时间采样 |
+| `wncl time [URL]` / `wncl time --json-url URL [--field PATH] [--format auto\|unix-seconds\|unix-millis\|rfc3339] [--samples N]` | HTTPS Date 头或 JSON 字段时间采样，报告偏差与不确定度 |
 | `wncl completions SHELL` | shell 补全脚本 |
 | `wncl diagnose` | 生成完整诊断报告（`--format md\|json`，`--output PATH` 落盘、拒绝覆盖） |
 | `wncl completions <shell>` | 输出 shell 补全脚本（bash/zsh/fish/powershell/elvish） |

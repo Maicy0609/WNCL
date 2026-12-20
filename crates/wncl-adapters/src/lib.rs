@@ -31,4 +31,6 @@ pub use files::{
 pub use git::GitAdapter;
 pub use github::GitHubClient;
 pub use mail::{MailAdapter, MailMessage, MailReceipt};
-pub use time::{ClockOffset, TimeAdapter, TimeSample};
+pub use time::{
+    ClockOffset, JsonTimeFormat, JsonTimeSource, ParsedJsonTime, TimeAdapter, TimeSample,
+};
