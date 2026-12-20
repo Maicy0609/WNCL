@@ -30,7 +30,8 @@ Proxy / TLS / Connection Manager（环境代理认证 · TLS · 连接池 · 超
 配置，否则连接复用与错误处理无法统一。
 
 详细设计见 [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md)，
-开发流程见 [docs/DEVELOPMENT.md](docs/DEVELOPMENT.md)。
+开发流程见 [docs/DEVELOPMENT.md](docs/DEVELOPMENT.md)，
+邮件/数据库服务商接入见 [docs/ADAPTERS.md](docs/ADAPTERS.md)。
 
 ## Crate 结构
 
@@ -83,7 +84,9 @@ transport 与 adapters 先做 core 内的模块，API 稳定后再拆 crate）�
 文件、WSS、时间/邮件/数据库适配器、CLI 补全、CI/质量），
 进度见 [docs/ROADMAP.md](docs/ROADMAP.md)。邮件/数据库适配器
 已按服务商 HTTPS API 形状实现并经本地 mock 验证，真实服务商
-凭据到位后还需真测；能力边界表不变。
+凭据到位后还需真测；能力边界表不变。接入说明（环境变量、
+请求/响应形状、mock 证据、待提供项）见
+[docs/ADAPTERS.md](docs/ADAPTERS.md)。
 
 ## 安全
 
@@ -93,7 +96,8 @@ transport 与 adapters 先做 core 内的模块，API 稳定后再拆 crate）�
   `WNCL_DB_API_KEY`（可选 `WNCL_DB_BEARER_TOKEN`）；endpoint
   由调用方传入代码，不写进配置文件。邮件/数据库适配器
   必须有对应服务商的 HTTPS API，无凭据时只有本地 mock
-  验证，不声称真实服务已通。
+  验证，不声称真实服务已通。详见
+  [docs/ADAPTERS.md](docs/ADAPTERS.md)。
 - 诊断报告必须对 URL 中的凭据、Authorization 请求头和
   敏感查询参数脱敏。
 - 重试只针对幂等或可重放的请求；POST 可能已在服务端执行成功，
